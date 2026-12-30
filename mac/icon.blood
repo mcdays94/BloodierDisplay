@@ -1,0 +1,35 @@
+namespace spill
+
+// iconutil decodes and re-encodes each PNG. Keep the compressed bytes
+// intact instead. ICNS counts each eight-byte header in its chunk length.
+priv fn length_field(mut bytes: Vec<u8>, value: u64) {
+    for divisor in [16777216u64, 65536u64, 256u64, 1u64] {
+        bytes.push(((value / divisor) % 256).to_u8())
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let names = ["16x16", "16x16@2x", "32x32", "32x32@2x", "128x128",
+                     "128x128@2x", "256x256", "256x256@2x", "512x512", "512x512@2x"]
+        let types = ["icp4", "ic11", "icp5", "ic12", "ic07", "ic13", "ic08", "ic14", "ic09", "ic10"]
+        let output = std.bytes.of_str("icns")
+        length_field(mut output, 0)
+        for i in 0..names.len() {
+            let png = std.sys.Fs.read("${args[0]}/icon_${names[i]}.png")?
+            if png.len() < 24 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71 {
+                return 1
+            }
+            for j in 0..4 { output.push(types[i].byte(j)) }
+            length_field(mut output, png.len() + 8)
+            for byte in png { output.push(byte) }
+        }
+        let size: Vec<u8> = []
+        length_field(mut size, output.len())
+        for i in 0..4 { output[4 + i] = size[i] }
+        std.sys.Fs.write(args[1], output)?
+        0
+    }
+}

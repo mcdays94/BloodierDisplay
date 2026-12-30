@@ -1,0 +1,302 @@
+namespace bloodier
+
+// Notices share one look: dark glass, white text and a short fade. None takes
+// the keyboard or the pointer, and all are released once hidden. A brightness
+// change that repeats moves the bar of the same panel.
+priv const TOAST_HEIGHT: f64 = 54.0
+priv const TOAST_WIDTH: f64 = 300.0
+priv const TOAST_SHOWN: f64 = 1.35
+priv const NOTICE_SHOWN: f64 = 2.0
+priv const TOAST_FADE: f64 = 0.18
+priv const PROBLEM: str = "exclamationmark.triangle"
+
+// Centred and low on the screen, clear of the Dock and the window in use.
+priv fn toast_frame(area: QuartzRect, wanted: f64) -> QuartzRect {
+    let width = std.num.min(wanted, area.width - 24.0)
+    let rise = (area.height * 0.22 - TOAST_HEIGHT / 2.0).round()
+    rect(area.x + ((area.width - width) / 2.0).round(), area.y + std.num.max(rise, 8.0), width, TOAST_HEIGHT)
+}
+
+priv fn toast_level(track: f64, percent: u64) -> f64 {
+    track * std.num.min(percent, 100u64).to_f64() / 100.0
+}
+
+priv fn toast_symbol(method: u64) -> str {
+    match method { 3 => "circle.lefthalf.filled", 4 => "circle.righthalf.filled", _ => "sun.max" }
+}
+
+// A panel above the dimmer that ignores the pointer and never takes focus.
+// Without a system animation, a replaced notice cannot linger as it closes.
+priv fn notice_panel(box: QuartzRect) -> Option<QuartzRef> needs { UI } {
+    let .Some(panel) = UI.panel(UI.alloc(UI.panel_class()), move box, 128, 2, false) else { return .None }
+    UI.release_on_close(panel, false)
+    UI.opaque(panel, false)
+    UI.ignore(panel, true)
+    UI.hides(panel, false)
+    UI.level(panel, 25)
+    UI.behavior(panel, 321)
+    UI.animation(panel, 2) // NSWindowAnimationBehaviorNone
+    .Some(UI.auto(panel))
+}
+
+priv fn toast_bar(parent: QuartzRef, frame: QuartzRect, color: QuartzRef) -> QuartzRef needs { UI } {
+    let bar = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move frame))
+    UI.wants_layer(bar, true)
+    let layer = UI.layer_ref(bar)
+    UI.radius(layer, frame.height / 2.0)
+    UI.clip(layer, true)
+    UI.fill(layer, UI.cg(color))
+    UI.append(parent, bar)
+    bar
+}
+
+// The glass holds one dark tint, so white text stays readable over a white
+// window.
+priv fn glass_panel(frame: QuartzRect, corner: f64) -> Option<QuartzRef> needs { UI } {
+    let .Some(panel) = notice_panel(frame) else { return .None }
+    UI.background(panel, UI.clear_color(UI.color_class()))
+    UI.appearance(panel, UI.appearance_named(UI.appearance_class(), global_string(UI.dark())))
+    let glass = UI.auto(UI.init_view(UI.alloc(UI.glass_class()), move rect(0.0, 0.0, frame.width, frame.height)))
+    UI.material(glass, 13) // NSVisualEffectMaterialHUDWindow
+    UI.state(glass, 1) // Stay active while another app has the focus.
+    UI.wants_layer(glass, true)
+    UI.radius(UI.layer_ref(glass), corner)
+    UI.clip(UI.layer_ref(glass), true)
+    UI.append(UI.content(panel), glass)
+    let tint = toast_bar(glass, rect(0.0, 0.0, frame.width, frame.height), UI.alpha(UI.black(UI.color_class()), 0.4))
+    UI.radius(UI.layer_ref(tint), corner)
+    UI.border(UI.layer_ref(tint), 1.0)
+    UI.stroke(UI.layer_ref(tint), UI.cg(UI.alpha(UI.white(UI.color_class()), 0.12)))
+    .Some(panel)
+}
+
+priv fn glass_tint(panel: QuartzRef) -> QuartzRef needs { UI, DisplayAPI } {
+    let glass = DisplayAPI.at(UI.children(UI.content(panel)), 0)
+    DisplayAPI.at(UI.children(glass), 0)
+}
+
+priv fn toast_parts(panel: QuartzRef) -> QuartzRef needs { UI, DisplayAPI } { UI.children(glass_tint(panel)) }
+
+priv fn white_label(text: str, size: f64, weight: f64) -> QuartzRef needs { UI, DisplayAPI } {
+    let label = UI.label(UI.label_class(), ns(text))
+    UI.font(label, UI.digits(UI.font_class(), size, weight))
+    UI.color(label, UI.white(UI.color_class()))
+    UI.fit(label)
+    label
+}
+
+priv fn notice_icon(tint: QuartzRef) needs { UI } {
+    let icon = UI.auto(UI.init_view(UI.alloc(UI.image_view_class()), move rect(19.0, 15.0, 24.0, 24.0)))
+    UI.tint(icon, UI.white(UI.color_class()))
+    UI.symbol_style(icon, UI.symbol_size(UI.symbol_style_class(), 18.0, 0.23))
+    UI.append(tint, icon)
+}
+
+priv fn draw_icon(panel: QuartzRef, name: str, label: str) needs { UI, DisplayAPI } {
+    if UI.symbol(UI.image_class(), ns(name), ns(label)) is .Some(symbol) {
+        UI.image(DisplayAPI.at(toast_parts(panel), 0), symbol)
+    }
+}
+
+// Tint order: icon, track holding the level, percentage, screen name.
+priv fn toast_panel(frame: QuartzRect) -> Option<QuartzRef> needs { UI, DisplayAPI } {
+    let .Some(panel) = glass_panel(frame, frame.height / 2.0) else { return .None }
+    UI.identifier(panel, ns("bd.toast"))
+    let tint = glass_tint(panel)
+    let white = UI.white(UI.color_class())
+    notice_icon(tint)
+    let value = white_label("100%", 16.0, 0.3)
+    let size = UI.bounds(value)
+    let edge = frame.width - 18.0 - size.width
+    let track = toast_bar(tint, rect(55.0, 14.0, edge - 67.0, 7.0), UI.alpha(white, 0.26))
+    let _ = toast_bar(track, rect(0.0, 0.0, 0.0, 7.0), white)
+    UI.align(value, 2) // NSTextAlignmentRight on arm64
+    UI.frame(value, move rect(edge, (frame.height - size.height) / 2.0, size.width, size.height))
+    UI.append(tint, value)
+    // A label insets its text by 2 points. Line it up with the track.
+    let name = white_label("Display", 12.0, 0.23)
+    UI.frame(name, move rect(53.0, 25.0, edge - 63.0, UI.bounds(name).height))
+    UI.shorten(name, 4) // NSLineBreakByTruncatingTail
+    UI.append(tint, name)
+    .Some(panel)
+}
+
+priv fn begin_motion(seconds: f64) needs { UI } {
+    let still = UI.reduce_motion(UI.workspace(UI.workspace_class()))
+    UI.begin_group(UI.motion_class())
+    UI.duration(UI.motion(UI.motion_class()), if still { 0.0 } else { seconds })
+}
+
+priv fn draw_toast(panel: QuartzRef, name: str, percent: u64, method: u64, moving: bool) needs { UI, DisplayAPI } {
+    let parts = toast_parts(panel)
+    draw_icon(panel, toast_symbol(method), match method { 3 => "Software brightness", 4 => "Contrast", _ => "Brightness" })
+    let track = DisplayAPI.at(parts, 1)
+    let size = UI.bounds(track)
+    let level = DisplayAPI.at(UI.children(track), 0)
+    let target = rect(0.0, 0.0, toast_level(size.width, percent), size.height)
+    begin_motion(0.15)
+    UI.frame(if moving { UI.animator(level) } else { level }, move target)
+    UI.end_group(UI.motion_class())
+    UI.text(DisplayAPI.at(parts, 2), ns("$percent%"))
+    UI.text(DisplayAPI.at(parts, 3), ns(name))
+}
+
+// Tint order: icon, title, detail. The panel is as wide as its text.
+priv fn message_panel(area: QuartzRect, symbol: str, title: str, detail: str) -> Option<QuartzRef> needs { UI, DisplayAPI } {
+    let heading = white_label(title, 14.0, 0.3)
+    let note = white_label(detail, 12.0, 0.0)
+    let high = UI.bounds(heading)
+    let low = if detail.is_empty() { rect(0.0, 0.0, 0.0, 0.0) } else { UI.bounds(note) }
+    let frame = toast_frame(area, std.num.max(high.width, low.width).ceil() + 75.0)
+    let .Some(panel) = glass_panel(frame, frame.height / 2.0) else { return .None }
+    let tint = glass_tint(panel)
+    notice_icon(tint)
+    draw_icon(panel, symbol, if symbol == PROBLEM { "Problem" } else { "Favourite" })
+    let base = ((frame.height - high.height - low.height) / 2.0).round()
+    UI.frame(heading, move rect(53.0, base + low.height, frame.width - 75.0, high.height))
+    UI.shorten(heading, 4)
+    UI.append(tint, heading)
+    if !detail.is_empty() {
+        UI.frame(note, move rect(53.0, base, frame.width - 75.0, low.height))
+        UI.shorten(note, 4)
+        UI.append(tint, note)
+    }
+    .Some(panel)
+}
+
+// Tint order: number, screen name.
+priv fn number_panel(area: QuartzRect, id: u64, name: str) -> Option<QuartzRef> needs { UI, DisplayAPI } {
+    let number = white_label("#$id", 56.0, 0.3)
+    let below = white_label(name, 15.0, 0.23)
+    let high = UI.bounds(number)
+    let low = if name.is_empty() { rect(0.0, 0.0, 0.0, 0.0) } else { UI.bounds(below) }
+    let w = std.num.min(std.num.max(high.width, low.width).ceil() + 64.0, area.width - 24.0)
+    let h = (high.height + low.height).ceil() + 36.0
+    let frame = rect(area.x + ((area.width - w) / 2.0).round(), area.y + ((area.height - h) / 2.0).round(), w, h)
+    let .Some(panel) = glass_panel(frame, 26.0) else { return .None }
+    let tint = glass_tint(panel)
+    centre_label(number, high, w, 19.0 + low.height)
+    UI.append(tint, number)
+    if !name.is_empty() {
+        UI.align(below, 1) // NSTextAlignmentCenter on arm64
+        UI.shorten(below, 4)
+        UI.frame(below, move rect(20.0, 19.0, w - 40.0, low.height))
+        UI.append(tint, below)
+    }
+    .Some(panel)
+}
+
+// An open menu or alert runs its own event loop. A notice must still leave.
+priv fn notice_timer(seconds: f64, shown: Option<QuartzRef>) needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let old = quartz_get(local, c"BDNoticeTimer")
+    if old.raw != 0 { UI.invalidate(old) }
+    let timer = UI.timer(UI.timer_class(), seconds, controller(), UI.sel(c"fadeNotices:"), shown, false)
+    UI.add_timer(UI.run_loop(UI.loop_class()), timer, global_string(UI.default_mode()))
+    modal_timer(timer)
+    DisplayAPI.set(local, timer, quartz_key(c"BDNoticeTimer"))
+}
+
+// Remove the last notices first, or quick repeats would draw on each other.
+priv fn clear_notices() needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let timer = quartz_get(local, c"BDNoticeTimer")
+    if timer.raw != 0 { UI.invalidate(timer) }
+    let shown = quartz_get(local, c"BDNotices")
+    for i in 0..quartz_count(shown) { UI.hide(DisplayAPI.at(shown, i), .None) }
+    for key in [c"BDNoticeTimer", c"BDNotices", c"BDToast"] { DisplayAPI.remove(local, quartz_key(key)) }
+}
+
+priv fn show_notice(panel: QuartzRef) needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let shown = quartz_get(local, c"BDNotices")
+    if shown.raw == 0 {
+        shown = DisplayAPI.array(DisplayAPI.array_class())
+        DisplayAPI.set(local, shown, quartz_key(c"BDNotices"))
+    }
+    DisplayAPI.append(shown, panel)
+    UI.front(panel)
+}
+
+priv fn fade(shown: QuartzRef) needs { UI, DisplayAPI } {
+    begin_motion(TOAST_FADE)
+    for i in 0..quartz_count(shown) { UI.opacity(UI.animator(DisplayAPI.at(shown, i)), 0.0) }
+    UI.end_group(UI.motion_class())
+}
+
+// The first timer carries the panels to fade. The second one closes them.
+@c_fn("bloodier_fade")
+pub fn fade_notices(_owner: u64, _cmd: u64, timer: u64) {
+    provide { UI, DisplayAPI } {
+        let .Some(shown) = UI.user_info(QuartzRef { raw: timer }) else { clear_notices(); return }
+        fade(shown)
+        notice_timer(TOAST_FADE + 0.05, .None)
+    }
+}
+
+priv fn find_screen(display: u64) -> Option<QuartzRef> needs { DisplayAPI } {
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        if screen_id(DisplayAPI.at(screens, i)) == display { return .Some(DisplayAPI.at(screens, i)) }
+    }
+    .None
+}
+
+priv fn toast(display: u64, percent: u64, method: u64) -> bool needs { UI, DisplayAPI } {
+    if controller().raw == 0 { return false }
+    let .Some(screen) = find_screen(display) else { return false }
+    let frame = toast_frame(UI.visible(screen), TOAST_WIDTH)
+    let panel = quartz_get(quartz_local(), c"BDToast")
+    // A change of screen or resolution needs a new panel, not a stretch.
+    let moving = panel.raw != 0 && UI.bounds(panel) == frame
+    if !moving {
+        clear_notices()
+        let .Some(created) = toast_panel(frame) else { return false }
+        panel = created
+        DisplayAPI.set(quartz_local(), panel, quartz_key(c"BDToast"))
+        show_notice(panel)
+    }
+    let name = quartz_text(DisplayAPI.name(screen) ?? QuartzRef {})
+    if name.is_empty() { name = "Display #$display" }
+    if method == 4 { name = "Contrast · $name" }
+    draw_toast(panel, name, percent, method, moving)
+    // Setting it through the animator also stops a fade in progress.
+    begin_motion(0.0)
+    UI.opacity(UI.animator(panel), 1.0)
+    UI.end_group(UI.motion_class())
+    notice_timer(TOAST_SHOWN, .Some(quartz_get(quartz_local(), c"BDNotices")))
+    true
+}
+
+// Brief feedback that never takes the keyboard from the current app.
+priv fn flash(display: u64, symbol: str, title: str, detail: str) -> bool needs { UI, DisplayAPI } {
+    clear_notices()
+    if controller().raw == 0 { return false }
+    let .Some(screen) = find_screen(display) else { return false }
+    let .Some(panel) = message_panel(UI.visible(screen), symbol, title, detail) else { return false }
+    show_notice(panel)
+    notice_timer(NOTICE_SHOWN, .Some(quartz_get(quartz_local(), c"BDNotices")))
+    true
+}
+
+// The command line has no app to run the timers, so it waits for the notices.
+priv fn identify(display: u64, wait: bool) -> bool needs { UI, DisplayAPI } {
+    if wait { let _ = app() }
+    clear_notices()
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        let screen = DisplayAPI.at(screens, i)
+        let id = screen_id(screen)
+        if (display != 0 && id != display) || !platform_valid(id) { continue }
+        let name = quartz_text(DisplayAPI.name(screen) ?? QuartzRef {})
+        if number_panel(UI.visible(screen), id, name) is .Some(panel) { show_notice(panel) }
+    }
+    let shown = quartz_get(quartz_local(), c"BDNotices")
+    if quartz_count(shown) == 0 { return false }
+    if !wait { notice_timer(NOTICE_SHOWN, .Some(shown)); return true }
+    let here = UI.run_loop(UI.loop_class())
+    UI.until(here, UI.date(UI.date_class(), NOTICE_SHOWN))
+    fade(shown)
+    UI.until(here, UI.date(UI.date_class(), TOAST_FADE + 0.05))
+    true
+}

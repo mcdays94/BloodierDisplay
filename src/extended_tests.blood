@@ -1,0 +1,27 @@
+namespace bloodier
+
+test "supplemental modes need a complete record with consistent ids, flags, density and rate" {
+    let raw = Vec.filled<u32>(53, 0)
+    raw[0] = 28
+    raw[1] = 0x00200001
+    raw[2] = 1024
+    raw[3] = 768
+    raw[9] = 60
+    raw[46] = 212
+    raw[47] = 3932160
+    raw[48] = 0x00200003
+    raw[49] = 28
+    raw[50] = 2048
+    raw[51] = 1536
+    raw[52] = 0x40000000
+    let target = extended_timing(raw, 28).get()?
+    assert target.id == 28 && target.hidpi && target.usable && target.millihertz == 60000
+    assert extended_timing(raw, 27) is .None
+    assert extended_timing(raw[..52], 28) is .None
+    for i in [0u64, 1, 2, 3, 9, 46, 47, 48, 49, 50, 51, 52] {
+        let value = raw[i]
+        raw[i] = 0
+        assert extended_timing(raw, 28) is .None
+        raw[i] = value
+    }
+}

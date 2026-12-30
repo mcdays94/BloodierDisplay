@@ -1,0 +1,259 @@
+namespace bloodier
+
+// Physical ANSI positions: minus, equals, 1, 2, 3, 4, 5.
+// Carbon registers only the chosen chords, and F14 and F15 while
+// media_keys.blood sends the Mac's own brightness keys there.
+priv const KEY_SIGNATURE: u32 = 0x42447370 // BDsp
+priv const KEY_COUNT: u64 = 7
+
+priv fn key_code(id: u64) -> u32 {
+    match id { 1 => 27, 2 => 24, 3 => 18, 4 => 19, 5 => 20, 6 => 21, 7 => 23, 8 => 107, 9 => 113, _ => 255 }
+}
+
+priv fn modifiers(choice: u64) -> u32 {
+    match choice { 1 => 0x1900, 2 => 0x1300, _ => 0 }
+}
+
+priv fn key_choice(id: u64) -> u64 needs { UI, DisplayAPI } {
+    match setting("shortcut.v1.$id") { "1" => 1, "2" => 2, _ => 0 }
+}
+
+// Store opaque Carbon references as numbers in the main thread dictionary.
+// Index zero belongs to the event handler, the rest to individual chords.
+priv fn key_ref(id: u64) -> u64 needs { UI, DisplayAPI } {
+    let .Some(n) = DisplayAPI.get(quartz_local(), ns("BDKey$id")) else { return 0 }
+    UI.uint(n)
+}
+
+priv fn remember_key(id: u64, ref: u64) needs { UI, DisplayAPI } {
+    let key = ns("BDKey$id")
+    if ref == 0 { DisplayAPI.remove(quartz_local(), key); return }
+    DisplayAPI.set(quartz_local(), UI.number(DisplayAPI.number_class(), ref), key)
+}
+
+@derive(Copy)
+priv struct KeyState { id: u64, choice: u64 = 0, conflict: bool = false }
+
+priv fn key_states() -> Vec<KeyState> needs { UI, DisplayAPI } {
+    let live = quartz_get(quartz_local(), c"BDStatus").raw != 0
+    let states: Vec<KeyState> = []
+    for id in 1..=KEY_COUNT {
+        let choice = key_choice(id)
+        states.push(KeyState { id, choice, conflict: live && choice != 0 && key_ref(id) == 0 })
+    }
+    move states
+}
+
+priv fn shortcut_name(id: u64) -> str {
+    match id { 1 => "Brightness Down", 2 => "Brightness Up", _ => "Favourite ${id - 2}" }
+}
+
+priv fn chord(id: u64, choice: u64) -> str {
+    let key = match id { 1 => "−", 2 => "=", _ => "${id - 2}" }
+    match choice { 1 => "⌃⌥⌘$key", 2 => "⌃⇧⌘$key", _ => "Off" }
+}
+
+// macOS copies a screenshot on Control-Shift-Command-3 and 4. Never register
+// or offer them, even if an earlier version saved one.
+priv fn screenshot_chord(id: u64, choice: u64) -> bool { choice == 2 && (id == 5 || id == 6) }
+
+priv fn shortcut_rows(mut rows: Vec<Row>, keys: [KeyState], media: u64, rival: str) {
+    rows.push(Row { depth: 0, title: "Keyboard Shortcuts", kind: "group" })
+    rows.push(Row { depth: 1, title: "Applies to the display under the pointer",
+                    detail: "Keys follow US keyboard positions." })
+    media_rows(mut rows, media, rival)
+    rows.push(Row { depth: 1, title: "All Shortcuts", kind: "group" })
+    rows.push(button_row(2, "Use ⌃⌥⌘ for All", Button { op: SHORTCUT, value: 1 }))
+    let shift = button_row(2, "Use ⌃⇧⌘ for All", Button { op: SHORTCUT, value: 2 })
+    shift.detail = "Skips Favourites 3 and 4. macOS uses those keys for screenshots."
+    rows.push(move shift)
+    rows.push(button_row(2, "Turn All Off", Button { op: SHORTCUT }))
+    rows.push(separator_row(1))
+    for k in keys {
+        let now = chord(k.id, k.choice)
+        let reserved = screenshot_chord(k.id, k.choice)
+        if reserved { now.push(" · Off, macOS uses it for screenshots") }
+        else if k.conflict { now.push(" · Unavailable, another app may use it") }
+        rows.push(Row { depth: 1, title: shortcut_name(k.id), kind: "group", detail: move now })
+        for option in 0..3 {
+            if screenshot_chord(k.id, option) {
+                rows.push(Row { depth: 2, title: chord(k.id, option), detail: "Reserved for macOS screenshots." })
+                continue
+            }
+            let item = button_row(2, chord(k.id, option), Button { op: SHORTCUT, value: k.id * 3 + option })
+            item.selected = if reserved { option == 0 } else { option == k.choice && !k.conflict }
+            rows.push(move item)
+        }
+    }
+}
+
+priv fn registrable(id: u64, choice: u64) -> bool {
+    modifiers(choice) != 0 && id >= 1 && id <= KEY_COUNT && !screenshot_chord(id, choice)
+}
+
+priv fn acquire_key(id: u64, choice: u64) -> u64 needs { UI, DisplayAPI } {
+    if registrable(id, choice) { reserve_key(id, modifiers(choice)) } else { 0 }
+}
+
+priv fn reserve_key(id: u64, held: u32) -> u64 needs { UI, DisplayAPI } {
+    let target = UI.event_target()
+    if key_ref(0) == 0 {
+        let handler = 0u64
+        let event = KeyEvent { signature: 0x6b657962, id: 5 } // 'keyb', kEventHotKeyPressed
+        if UI.handler(target, UI.hotkey_fn(), 1, event, 0, mut handler) != 0 { return 0 }
+        remember_key(0, handler)
+    }
+    let key = KeyEvent { signature: KEY_SIGNATURE, id: id.to_u32() }
+    let ref = 0u64
+    // kEventHotKeyExclusive: do not deliver one press to two applications.
+    if UI.register_key(key_code(id), held, move key, target, 1, mut ref) != 0 { return 0 }
+    ref
+}
+
+priv fn start_shortcuts() needs { UI, DisplayAPI } {
+    for id in 1..=KEY_COUNT {
+        let choice = key_choice(id)
+        if choice != 0 { remember_key(id, acquire_key(id, choice)) }
+    }
+}
+
+priv fn stop_shortcuts() needs { UI, DisplayAPI } {
+    for id in 1..=KEY_COUNT {
+        let ref = key_ref(id)
+        if ref != 0 { let _ = UI.unregister_key(ref); remember_key(id, 0) }
+    }
+    let handler = key_ref(0)
+    if handler != 0 { let _ = UI.remove_handler(handler); remember_key(0, 0) }
+}
+
+priv service ShortcutIO {
+    fn reserve(id: u64, choice: u64) -> u64
+    fn release(ref: u64) -> bool
+    fn save(id: u64, choice: u64) -> bool
+}
+
+priv layer MacKeys: ShortcutIO needs { UI, DisplayAPI } {
+    fn reserve(id: u64, choice: u64) -> u64 { acquire_key(id, choice) }
+    fn release(ref: u64) -> bool { UI.unregister_key(ref) == 0 }
+    fn save(id: u64, choice: u64) -> bool {
+        store_setting("shortcut.v1.$id", if choice == 0 { "" } else { "$choice" })
+    }
+}
+
+// A failed reservation leaves the old shortcut and preference intact.
+priv fn replace_key(id: u64, choice: u64, previous: u64, old: u64) -> Option<u64> needs { ShortcutIO } {
+    if id == 0 || id > KEY_COUNT || choice > 2 || screenshot_chord(id, choice) { return .None }
+    if previous == choice && (old != 0 || choice == 0) { return .Some(old) }
+    let next = if choice == 0 { 0 } else { ShortcutIO.reserve(id, choice) }
+    if choice != 0 && next == 0 { return .None }
+    if !ShortcutIO.save(id, choice) || (old != 0 && !ShortcutIO.release(old)) {
+        if next != 0 { let _ = ShortcutIO.release(next) }
+        let _ = ShortcutIO.save(id, previous)
+        return .None
+    }
+    .Some(next)
+}
+
+// Zero selects every action that can take the chord.
+priv fn chosen_keys(id: u64, choice: u64) -> Vec<u64> {
+    [key for key in 1..=KEY_COUNT if key == id || (id == 0 && !screenshot_chord(key, choice))]
+}
+
+// Each action succeeds or keeps its old chord alone.
+priv fn change_shortcut(id: u64, choice: u64) needs { UI, DisplayAPI, LightAPI, KeyboardAPI, ShortcutIO } {
+    if id == MEDIA_KEYS { change_media(choice); return }
+    if id == 0 && choice == 0 && key_choice(MEDIA_KEYS) != 0 { change_media(0) }
+    let failed = ""
+    for key in chosen_keys(id, choice) {
+        if replace_key(key, choice, key_choice(key), key_ref(key)) is .Some(next) { remember_key(key, next) }
+        else {
+            if !failed.is_empty() { failed.push(", ") }
+            failed.push(shortcut_name(key))
+        }
+    }
+    if failed.is_empty() { return }
+    explain(problem_title(SHORTCUT),
+            "$failed kept the previous setting. Another app may use the combination. Try the other one or choose Off.")
+}
+
+priv fn contains_point(area: QuartzRect, p: Point) -> bool {
+    // AppKit's unflipped frames include the top and left edges.
+    p.x >= area.x && p.x < area.x + area.width && p.y > area.y && p.y <= area.y + area.height
+}
+
+priv fn pointer_display() -> u64 needs { UI, DisplayAPI } {
+    let cursor = UI.pointer(UI.event_class())
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        let screen = DisplayAPI.at(screens, i)
+        if contains_point(UI.bounds(screen), cursor) { return screen_id(screen) }
+    }
+    0
+}
+
+priv fn step_light(level: Brightness, up: bool) -> u64 {
+    if up { return std.num.min(100u64, level.percent + 5) }
+    if level.percent <= level.minimum + 5 { return level.minimum }
+    level.percent - 5
+}
+
+// The caller holds a fresh scan that contains this display.
+priv fn move_light(display: u64, up: bool, steps: u64) needs { UI, DisplayAPI, LightIO } {
+    for i in 0..platform_count() {
+        let p = platform_panel(i)
+        if p.id != display { continue }
+        let .Some(level) = brightness_for(p) else {
+            let _ = flash(display, PROBLEM, "Brightness", "No control is available for this display.")
+            return
+        }
+        let next = level.clone()
+        for _ in 0..steps { next.percent = step_light(next, up) }
+        let actual = adjust(display, level, next.percent, false)
+        let _ = if actual >= 0 { toast(display, actual.to_u64(), light_method(level)) }
+                else { flash(display, PROBLEM, "Brightness", "The display did not accept the change.") }
+        return
+    }
+}
+
+// A shortcut can fire over a full-screen app. Use a passing notice unless a
+// preview needs an answer or could not be undone.
+priv fn use_shortcut(id: u64) needs { UI, DisplayAPI, LightIO, Driver, Slots } {
+    if platform_scan() <= 0 { return }
+    let display = pointer_display()
+    if display == 0 { return }
+    if !platform_valid(display) {
+        let _ = flash(display, PROBLEM, shortcut_name(id), "Unavailable while this display is mirrored or inactive.")
+        return
+    }
+    if id > 2 {
+        let .Some(screen) = find_display(display) else { return }
+        let action = Button { op: USE, display, value: id - 2 }
+        let check = favourite(screen, action, true)
+        if check.code != 0 || !check.message.starts_with("Preview only") {
+            let _ = flash(display, if check.code == 0 { "star.fill" } else { PROBLEM }, shortcut_name(id), check.message)
+            return
+        }
+        report_change(action, favourite(screen, action, false))
+        return
+    }
+    move_light(display, id == 2, 1)
+}
+
+@c_fn("bloodier_hotkey")
+pub fn handle_hotkey(_next: u64, event: u64, _info: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights, Quartz, MacSlots } {
+            let key = KeyEvent { signature: 0, id: 0 }
+            // Direct object '----' with type 'hkid'.
+            if UI.key_data(event, 0x2d2d2d2d, 0x686b6964, 0, 8, 0, mut key) != 0 ||
+               key.signature != KEY_SIGNATURE || key.id == 0 || key.id.to_u64() > BRIGHTER_KEY { return -9874 }
+            if busy() || quartz_get(quartz_local(), c"BDTracking").raw != 0 ||
+               key_ref(key.id.to_u64()) == 0 { return 0 }
+            if key.id.to_u64() > KEY_COUNT { press_key(key.id.to_u64()); return 0 }
+            start_action()
+            defer finish_action()
+            use_shortcut(key.id.to_u64())
+            0
+        }
+    }
+}

@@ -1,0 +1,180 @@
+namespace smoke
+
+// Only read commands and explicit previews can reach the executable.
+priv fn safe(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    let last = args[args.len() - 1]
+    match args[0] {
+        "--help" | "list" | "layout" | "menu" | "modes" => true,
+        "brightness" | "dim" | "contrast" | "input" | "favourite" =>
+            (args.len() == 3 && last == "--json") || last == "--dry-run",
+        "set" | "main" | "move" | "mirror" | "unmirror" => last == "--dry-run",
+        _ => false,
+    }
+}
+
+priv fn cli(move args: Vec<str>, code: u8) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    assert safe(args)
+    let cmd = std.sys.command("../target/bloodier")
+    cmd.args = move args
+    cmd.timeout_ns = 20000000000
+    let out = std.sys.Process.run_status(cmd)?
+    assert !out.timed_out && out.status == std.sys.Exit.Code { code }
+    out.stdout.trim().clone()
+}
+
+@derive(std.Json, Eq, Copy)
+priv struct Timing {
+    id: u64, width: u64, height: u64, pixel_width: u64, pixel_height: u64,
+    millihertz: u64, usable: bool, hidpi: bool,
+}
+
+@derive(std.Json, Eq, Copy)
+priv struct Position {
+    id: u64, x: i64, y: i64, width: i64, height: i64, main: bool, active: bool, mirrored: bool,
+}
+
+@derive(std.Json)
+priv struct Level { method: str, percent: u64, minimum: u64, raw_max: u64 }
+
+@derive(std.Json)
+priv struct InputChoice { code: u64, name: str }
+
+@derive(std.Json)
+priv struct Inputs { current: u64, listed: bool, choices: Vec<InputChoice> }
+
+@derive(std.Json)
+priv struct Panel {
+    id: u64, name: str, main: bool, built_in: bool, active: bool, mirrored: bool,
+    current: Timing, x: i64, y: i64, brightness: Option<Level>,
+}
+
+@derive(std.Json)
+priv struct Item { depth: u64, kind: str, display: u64, mode: u64, selected: bool, title: str }
+
+test "no interactive app, preference write, badge or live change in smoke checks" {
+    assert !safe([])
+    assert !safe(["identify"])
+    assert !safe(["set", "7", "12"])
+    assert !safe(["set", "7", "1440x900@60:2x"])
+    assert !safe(["mirror", "1", "2"])
+    assert !safe(["dim", "1", "50"])
+    assert !safe(["contrast", "1", "50"])
+    assert !safe(["input", "1", "hdmi"])
+    assert !safe(["favourite", "1", "2", "save"])
+}
+
+test "release CLI, AppKit, mode choices, brightness and dry runs agree" {
+    provide { std.sys.Host } {
+        assert cli(["--help"], 0)?.contains("BloodierDisplay")
+        let _ = cli(["list", "--unknown"], 2)?
+        let _ = cli(["modes", "-1"], 2)?
+        let before = std.json.decode<Vec<Panel>>(cli(["list", "--json"], 0)?)?
+        let layout = std.json.decode<Vec<Position>>(cli(["layout", "--json"], 0)?)?
+        let rows = std.json.decode<Vec<Item>>(cli(["menu", "--json"], 0)?)?
+        assert rows.len() == std.num.parse_u64(cli(["menu", "--count"], 0)?)?
+        assert rows[rows.len() - 1].kind == "quit"
+        let shortcuts = false
+        let sleep = false
+        let options = false
+        for row in rows {
+            if row.title == "Keyboard Shortcuts" { shortcuts = true }
+            if row.title == "Prevent Sleep" && row.kind == "group" { sleep = true }
+            if row.title == "App Options" && row.kind == "group" { options = true }
+            assert row.depth < 4 && (row.kind == "separator" || !row.title.is_empty())
+        }
+        assert shortcuts && sleep && options && before.len() == layout.len()
+        for d in before {
+            let id = "${d.id}"
+            let _ = cli(["set", id.clone(), "1x1@0.0001", "--dry-run"], 2)?
+            let _ = cli(["set", id.clone(), "4294967295x4294967295", "--dry-run"], 1)?
+            let found = false
+            for t in layout {
+                if t.id == d.id {
+                    found = true
+                    assert t.x == d.x && t.y == d.y && t.main == d.main
+                }
+            }
+            assert found
+            let modes = std.json.decode<Vec<Timing>>(cli(["modes", id.clone(), "--json"], 0)?)?
+            let counts = Map.new<u64, u64>()
+            for m in modes {
+                let count = counts.lookup(m.id) ?? 0
+                counts.insert(m.id, count + 1)
+            }
+            let eligible = Set.new<u64>()
+            let offered = Set.new<u64>()
+            let alternative = false
+            let sliders = 0u64
+            let controls = false
+            let saved = false
+            let headers = 0u64
+            for row in rows {
+                if row.display != d.id { continue }
+                if row.kind == "brightness" { sliders += 1 }
+                if row.kind == "monitor" { controls = true }
+                if row.kind == "header" { headers += 1; assert row.title.contains(d.name) }
+                if row.title == "Save Current Mode" { saved = true }
+                if row.kind != "mode" { continue }
+                let _ = offered.insert(row.mode)
+                assert !row.selected || row.mode == d.current.id
+            }
+            for m in modes {
+                if !d.active || d.mirrored || d.current.width == 0 || d.current.height == 0 ||
+                   !m.usable || m.width == 0 || m.height == 0 || m.pixel_width == 0 ||
+                   m.pixel_height == 0 || counts.lookup(m.id) != .Some(1) { continue }
+                let _ = eligible.insert(m.id)
+                assert offered.contains(m.id)
+                if !alternative && m.id != d.current.id {
+                    assert cli(["set", id.clone(), "${m.id}", "--dry-run"], 0)?.contains("Preview only")
+                    alternative = true
+                }
+            }
+            assert eligible.len() == offered.len() && headers == 1
+            if d.brightness is .Some(level) {
+                assert sliders == 1
+                let read = std.json.decode<Level>(cli(["brightness", id.clone(), "--json"], 0)?)?
+                assert read.method == level.method && read.percent <= 100 && read.percent >= read.minimum
+                assert cli(["brightness", id.clone(), "37", "--dry-run"], 0)?.contains("Preview only")
+                let _ = cli(["brightness", id.clone(), "101", "--dry-run"], 2)?
+                if d.built_in {
+                    assert cli(["dim", id.clone(), "30", "--dry-run"], 0)?.contains("Preview only")
+                    let _ = cli(["dim", id.clone(), "9", "--dry-run"], 2)?
+                }
+                assert controls == (level.method == "ddc" || (level.method == "software" && level.percent < 100 && !d.built_in))
+            } else { assert sliders == 0 && !controls }
+            if controls {
+                let contrast = std.json.decode<Level>(cli(["contrast", id.clone(), "--json"], 0)?)?
+                assert contrast.method == "contrast" && contrast.percent <= 100
+                assert cli(["contrast", id.clone(), "37", "--dry-run"], 0)?.contains("Preview only")
+                let state = std.json.decode<Inputs>(cli(["input", id.clone(), "--json"], 0)?)?
+                assert !state.choices.is_empty() && state.current < 256
+                for c in state.choices {
+                    let answer = cli(["input", id.clone(), "${c.code}", "--dry-run"], 0)?
+                    assert answer.contains(if c.code == state.current { "Already on" } else { "Preview only" })
+                }
+                std.sys.Stdio.eprintln("Display $id: contrast ${contrast.percent}%, ${state.choices.len()} inputs")
+            } else if d.built_in {
+                let _ = cli(["contrast", id.clone(), "--json"], 1)?
+                let _ = cli(["input", id.clone(), "--json"], 1)?
+            }
+            if saved {
+                assert cli(["favourite", id.clone(), "--json"], 0)?.contains("slot")
+                assert cli(["favourite", id.clone(), "1", "save", "--dry-run"], 0)?.contains("Preview only")
+                assert cli(["favourite", id.clone(), "1", "clear", "--dry-run"], 0)?.contains("Preview only")
+            }
+            if d.main && layout.len() == 1 && d.active && !d.mirrored {
+                assert cli(["main", id.clone(), "--dry-run"], 0)?.contains("Preview only")
+            }
+            let _ = cli(["mirror", id.clone(), id.clone(), "--dry-run"], 1)?
+            std.sys.Stdio.eprintln("Display $id: ${modes.len()} modes, ${eligible.len()} selectable")
+        }
+        let after = std.json.decode<Vec<Panel>>(cli(["list", "--json"], 0)?)?
+        assert after.len() == before.len()
+        for i in 0..after.len() {
+            assert after[i].id == before[i].id && after[i].current == before[i].current
+        }
+        assert layout == std.json.decode<Vec<Position>>(cli(["layout", "--json"], 0)?)?
+        std.sys.Stdio.eprintln("${rows.len()} menu items agree. Display modes and positions unchanged.")
+    }
+}

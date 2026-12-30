@@ -1,0 +1,5 @@
+Package {
+    name: "smoke"
+    toolchain: "0.0.23"
+    caps: [.Process, .Stdio]
+}

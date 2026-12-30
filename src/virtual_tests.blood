@@ -1,0 +1,78 @@
+namespace bloodier
+
+test "the virtual screen signature requires the vendor, model and serial" {
+    assert virtual_product(0x4244, 1, 1)
+    assert !virtual_product(612, 1, 1)
+    assert !virtual_product(0x4244, 1, 0)
+    assert !virtual_product(0x4244, 2, 1)
+}
+
+test "a virtual extension never takes over the primary or connects as a mirror" {
+    assert connection_state(1, 1, 2, false, true) == .Ready
+    assert connection_state(1, 2, 2, false, true) == .Primary
+    assert connection_state(1, 3, 2, false, true) == .Primary
+    assert connection_state(1, 1, 1, false, true) == .Primary
+    assert connection_state(1, 1, 2, true, false) == .Mirrored
+    assert connection_state(1, 1, 0, false, false) == .Pending
+    assert connection_state(1, 1, 2, false, false) == .Pending
+}
+
+test "only incomplete readbacks retry, and retries stop after six checks" {
+    for reason in [VirtualCheck.Ready, .Mirrored, .Primary, .Failed] {
+        assert !retry_connection(reason, 1)
+    }
+    assert retry_connection(.Pending, 1) && retry_connection(.Pending, 5)
+    assert !retry_connection(.Pending, 6)
+}
+
+test "a stale virtual verification timer cannot complete a different action" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let local = quartz_local()
+        let old = DisplayAPI.dict(DisplayAPI.dict_class())
+        let next = DisplayAPI.dict(DisplayAPI.dict_class())
+        let timer = UI.timer(UI.timer_class(), 0.35, controller(), UI.sel(c"verifyVirtual:"), .Some(old), false)
+        defer UI.invalidate(timer)
+        start_action()
+        DisplayAPI.set(local, next, quartz_key(c"BDConnecting"))
+        virtual_connected(0, 0, timer.raw)
+        assert busy() && quartz_get(local, c"BDConnecting").raw == next.raw
+        detach_virtual()
+        finish_action()
+    }
+}
+
+test "virtual screens accept portrait, high refresh and bounded HiDPI modes" {
+    assert virtual_spec("1080x1920@60") == .Some(VirtualSpec { width: 1080, height: 1920, hz: 60, scale: 1 })
+    assert virtual_spec(" 1440x900@120 2x ") == .Some(VirtualSpec { width: 1440, height: 900, hz: 120, scale: 2 })
+    assert virtual_spec("4096x2160@24").is_some()
+}
+
+test "virtual screens share one scale and enforce the first mode's backing dimensions" {
+    let list = virtual_modes("1280x800@60, 1024x640@60, 1280x800@60").get()?
+    assert list.len() == 2 && list[1].height == 640
+    assert virtual_modes("1024x640@60,1280x800@60") is .None
+    assert virtual_modes("1280x800@60,1024x640@60 2x") is .None
+    assert virtual_modes("1024x640@60,") is .None
+    assert virtual_modes("1280x800@60 2x,1024x640@120 2x").is_some()
+}
+
+test "a saved virtual desktop size cannot substitute for the requested HiDPI mode" {
+    let prior = Mode { id: 6, width: 1280, height: 800, pixel_width: 1280, pixel_height: 800,
+                       hidpi: false, usable: true, millihertz: 60000 }
+    let target = mode_fixture(10, 60000)
+    let low = Mode { id: 11, pixel_width: 1440, pixel_height: 900, hidpi: false, ..target }
+    let spec = virtual_spec("1440x900@60 2x").get()?
+    assert preferred_virtual_mode([prior, low, target], spec) == .Some(target)
+    assert preferred_virtual_mode([prior, low], spec) is .None
+    assert preferred_virtual_mode([prior, Mode { usable: false, ..target }], spec) is .None
+    assert preferred_virtual_mode([prior, mode_fixture(10, 120000)], spec) is .None
+}
+
+test "virtual screens reject excessive backing sizes and invalid timings" {
+    for spec in ["0x0@60", "800x600", "1024x768@0", "800x600@121", "1920x1200@60 2x",
+                 "4096x4096@60", "4294967295x4294967295@60", "800x600@60 3x", "1920x@60"] {
+        assert virtual_spec(spec) is .None
+    }
+}

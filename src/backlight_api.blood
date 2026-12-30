@@ -1,0 +1,101 @@
+namespace bloodier
+
+@repr(transparent) @derive(Copy)
+priv struct BacklightRef { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+priv struct BacklightFrame { x: f64, y: f64, width: f64, height: f64 }
+
+@repr(C) @derive(Copy)
+priv struct BacklightRange { start: i64 = 0, length: i64 }
+
+priv extern service LightAPI {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(lib: u64) -> i32 = "dlclose"
+    @indirect fn can_change(fp: u64, display: u32) -> bool
+    @indirect fn get_light(fp: u64, display: u32, mut value: f32) -> i32
+    @indirect fn set_light(fp: u64, display: u32, value: f32) -> i32
+
+    fn builtin(display: u32) -> u32 = "CGDisplayIsBuiltin"
+    fn online(display: u32) -> u32 = "CGDisplayIsOnline"
+    fn active(display: u32) -> u32 = "CGDisplayIsActive"
+    fn mirrored(display: u32) -> u32 = "CGDisplayIsInMirrorSet"
+    fn vendor(display: u32) -> u32 = "CGDisplayVendorNumber"
+    fn model(display: u32) -> u32 = "CGDisplayModelNumber"
+    fn serial(display: u32) -> u32 = "CGDisplaySerialNumber"
+    fn displays(capacity: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetOnlineDisplayList"
+
+    fn matching(name: std.ffi.CStr) -> u64 = "IOServiceMatching"
+    fn services(port: u32, filter: u64, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices"
+    fn next(iterator: u32) -> u32 = "IOIteratorNext"
+    fn current(iterator: u32) -> u32 = "IOIteratorIsValid"
+    fn drop_io(obj: u32) -> i32 = "IOObjectRelease"
+    fn property(node: u32, key: BacklightRef, allocator: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty"
+    @indirect fn channel(fp: u64, allocator: u64, node: u32) -> u64
+    @indirect fn edid(fp: u64, channel: u64, mut data: u64) -> i32
+    @indirect fn i2c(fp: u64, channel: u64, address: u32, sub: u32, @ptr mut bytes: [u8], length: u32) -> i32
+    fn delay(micros: u32) -> i32 = "usleep"
+
+    fn equal(a: u64, b: u64) -> bool = "CFEqual"
+    fn release(obj: u64) = "CFRelease"
+    fn length(data: u64) -> i64 = "CFDataGetLength"
+    fn bytes(data: u64, move range: BacklightRange, @ptr mut bytes: [u8]) = "CFDataGetBytes"
+    fn request(data: u64, move range: BacklightRange, mut result: BacklightRequest) = "CFDataGetBytes"
+    fn response(data: u64, move range: BacklightRange, mut result: i32) = "CFDataGetBytes"
+    fn request_data(allocator: u64, value: BacklightRequest, size: i64) -> u64 = "CFDataCreate"
+    fn response_data(allocator: u64, @ptr value: [i32], size: i64) -> u64 = "CFDataCreate"
+
+    @c_symbol("backlight_receive") fn callback() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> u64>
+    fn local(allocator: u64, name: BacklightRef, callback: std.ffi.CFn<fn(u64, i32, u64, u64) -> u64>, context: u64, free_info: u64) -> u64 = "CFMessagePortCreateLocal"
+    fn remote(allocator: u64, name: BacklightRef) -> u64 = "CFMessagePortCreateRemote"
+    fn send(port: u64, op: i32, data: u64, send_timeout: f64, receive_timeout: f64, mode: u64, mut reply: u64) -> i32 = "CFMessagePortSendRequest"
+    fn invalidate(port: u64) = "CFMessagePortInvalidate"
+    fn source(allocator: u64, port: u64, order: i64) -> u64 = "CFMessagePortCreateRunLoopSource"
+    fn main_loop() -> u64 = "CFRunLoopGetMain"
+    fn add_source(run_loop: u64, source: u64, mode: u64) = "CFRunLoopAddSource"
+    @c_symbol("kCFRunLoopCommonModes") fn common_modes() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFRunLoopDefaultMode") fn default_mode() -> std.ffi.Ptr<u64>
+    fn copy_mode(mut out: u64, address: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
+
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(pool: u64) = "objc_autoreleasePoolPop"
+    fn saved(owner: BacklightRef, key: u64) -> u64 = "objc_getAssociatedObject"
+    fn save(owner: BacklightRef, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    fn drop_panel(panel: BacklightRef) = "objc_release"
+    @objc_class("NSString") fn string_class() -> BacklightRef
+    @objc("stringWithUTF8String:") fn string(cls: BacklightRef, text: std.ffi.CStr) -> BacklightRef
+    @objc_class("NSScreen") fn screen_class() -> BacklightRef
+    @objc("screens") fn screens(cls: BacklightRef) -> BacklightRef
+    @objc("deviceDescription") fn description(screen: BacklightRef) -> BacklightRef
+    @objc("objectForKey:") fn number(dict: BacklightRef, key: BacklightRef) -> Option<BacklightRef>
+    @objc("unsignedIntValue") fn id(number: BacklightRef) -> u32
+    @objc("frame") fn frame(screen: BacklightRef) -> BacklightFrame
+    @objc_class("NSMutableArray") fn array_class() -> BacklightRef
+    @objc("array") fn array(cls: BacklightRef) -> BacklightRef
+    @objc("count") fn count(array: BacklightRef) -> u64
+    @objc("objectAtIndex:") fn item(array: BacklightRef, index: u64) -> BacklightRef
+    @objc("addObject:") fn add(array: BacklightRef, item: BacklightRef)
+    @objc("removeObjectAtIndex:") fn remove(array: BacklightRef, index: u64)
+    @objc_class("NSPanel") fn panel_class() -> BacklightRef
+    @objc("alloc") fn alloc(cls: BacklightRef) -> BacklightRef
+    @objc("initWithContentRect:styleMask:backing:defer:") fn panel(obj: BacklightRef, move frame: BacklightFrame, style: u64, backing: u64, deferred: bool) -> Option<BacklightRef>
+    @objc("setReleasedWhenClosed:") fn release_on_close(obj: BacklightRef, value: bool)
+    @objc("setOpaque:") fn opaque(obj: BacklightRef, value: bool)
+    @objc_class("NSColor") fn color_class() -> BacklightRef
+    @objc("blackColor") fn black(cls: BacklightRef) -> BacklightRef
+    @objc("setBackgroundColor:") fn background(obj: BacklightRef, color: BacklightRef)
+    @objc("setHasShadow:") fn shadow(obj: BacklightRef, value: bool)
+    @objc("setIgnoresMouseEvents:") fn ignore_mouse(obj: BacklightRef, value: bool)
+    @objc("setHidesOnDeactivate:") fn hides(obj: BacklightRef, value: bool)
+    @objc("setLevel:") fn level(obj: BacklightRef, value: i64)
+    @objc("setCollectionBehavior:") fn behavior(obj: BacklightRef, value: u64)
+    @objc("setAlphaValue:") fn alpha(obj: BacklightRef, value: f64)
+    @objc("setFrame:display:") fn position(obj: BacklightRef, move frame: BacklightFrame, draw: bool)
+    @objc("orderFrontRegardless") fn front(obj: BacklightRef)
+    @objc("orderOut:") fn hide(obj: BacklightRef, sender: Option<BacklightRef>)
+}
+
+priv fn backlight_string(text: std.ffi.CStr) -> BacklightRef needs { LightAPI } {
+    LightAPI.string(LightAPI.string_class(), text)
+}

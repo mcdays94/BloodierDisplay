@@ -1,0 +1,135 @@
+namespace bloodier
+
+@derive(std.Json)
+pub struct Display {
+    id: u64,
+    name: str,
+    main: bool,
+    built_in: bool,
+    active: bool,
+    mirrored: bool,
+    current: Mode,
+    x: i64 = 0,
+    y: i64 = 0,
+    brightness: Option<Brightness> = .None,
+}
+
+priv struct Screen {
+    display: Display,
+    modes: Vec<Mode>,
+}
+
+priv fn read_display(index: u64) -> Display needs { DisplayAPI } {
+    let entry = quartz_entry(index)
+    let state = quartz_read(entry, c"scan")
+    let t = state.tile
+    let name = quartz_text(quartz_get(entry, c"name"))
+    if name.is_empty() { name = "Display ${t.id}" }
+    Display {
+        id: t.id, name: move name, main: t.main, built_in: state.builtin,
+        x: t.x, y: t.y, active: t.active, mirrored: t.mirrored, current: state.mode,
+    }
+}
+
+priv fn read_screen(index: u64) -> Screen needs { DisplayAPI } {
+    let display = read_display(index)
+    let entry = quartz_entry(index)
+    let catalogue = quartz_modes(entry)
+    defer DisplayAPI.remove(entry, quartz_key(c"modes"))
+    let count = quartz_count(catalogue)
+    let modes = Vec.with_capacity<Mode>(count)
+    let seen = Map.new<u64, Mode>()
+    for i in 0..count {
+        let m = quartz_describe(DisplayAPI.at(catalogue, i))
+        if seen.lookup(m.id) is .Some(previous) {
+            if previous == m { continue }
+        } else {
+            seen.insert(m.id, m)
+        }
+        modes.push(m)
+    }
+    if count > 0 && display.active && !display.mirrored {
+        append_extra_modes(display.id.to_u32(), seen, mut modes)
+    }
+    modes.sort_by { a, b => mode_order(a, b) }
+    Screen { display: move display, modes: move modes }
+}
+
+priv fn mode_order(a: Mode, b: Mode) -> Ordering {
+    if a.hidpi != b.hidpi { return if a.hidpi { .Less } else { .Greater } }
+    if a.width != b.width { return b.width.cmp(a.width) }
+    if a.height != b.height { return b.height.cmp(a.height) }
+    if a.pixel_width != b.pixel_width { return b.pixel_width.cmp(a.pixel_width) }
+    if a.pixel_height != b.pixel_height { return b.pixel_height.cmp(a.pixel_height) }
+    if a.millihertz != b.millihertz { return b.millihertz.cmp(a.millihertz) }
+    a.id.cmp(b.id)
+}
+
+priv fn same_size(a: Mode, b: Mode) -> bool {
+    a.width == b.width && a.height == b.height &&
+        a.pixel_width == b.pixel_width && a.pixel_height == b.pixel_height
+}
+
+priv fn frequency(rate: u64) -> str {
+    // Quartz returns zero when it does not specify a fixed rate.
+    if rate == 0 { return "System rate" }
+    let hz = rate / 1000
+    let fraction = rate % 1000
+    if fraction == 0 { return "$hz Hz" }
+    let digits = "${fraction + 1000}"
+    let end: u64 = if fraction % 100 == 0 { 2 } else if fraction % 10 == 0 { 3 } else { 4 }
+    "$hz.${digits[1..end]} Hz"
+}
+
+priv fn resolution(m: Mode) -> str {
+    if m.width == 0 || m.height == 0 { return "Unavailable" }
+    let label = "${m.width} × ${m.height}"
+    if m.hidpi { label.push(" HiDPI") }
+    label
+}
+
+priv fn summary(m: Mode) -> str {
+    if m.width == 0 { return "Mode unavailable" }
+    "${resolution(m)} · ${frequency(m.millihertz)}"
+}
+
+priv fn display_label(d: Display) -> str {
+    let label = d.name.clone()
+    if d.main { label.push(" · Main") }
+    if d.mirrored { label.push(" · Mirrored") }
+    if !d.active { label.push(" · Inactive") }
+    label
+}
+
+priv fn blocked_reason(d: Display) -> str {
+    if !d.active { return "The display is inactive." }
+    if d.mirrored { return "Stop mirroring before changing a single display." }
+    if d.current.width == 0 || d.current.height == 0 {
+        return "Quartz did not report a mode to restore."
+    }
+    ""
+}
+
+priv fn selectable(m: Mode) -> bool {
+    m.usable && m.width > 0 && m.height > 0 && m.pixel_width > 0 && m.pixel_height > 0
+}
+
+priv fn ambiguous_ids(modes: Vec<Mode>) -> Set<u64> {
+    let seen = Set.new<u64>()
+    let duplicates = Set.new<u64>()
+    for mode in modes {
+        if !seen.insert(mode.id) { let _ = duplicates.insert(mode.id) }
+    }
+    move duplicates
+}
+
+priv fn lookup(modes: Vec<Mode>, id: u64) -> Option<Mode> {
+    let found: Option<Mode> = .None
+    for m in modes {
+        if m.id != id { continue }
+        // Never guess if one ID identifies more than one timing.
+        if found.is_some() { return .None }
+        found = .Some(m)
+    }
+    found
+}

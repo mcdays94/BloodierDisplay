@@ -1,0 +1,329 @@
+namespace bloodier
+
+priv const HELP: str = """
+BloodierDisplay
+  bloodier                           Open the menu bar app
+  bloodier list [--json]             Show online displays and their current modes
+  bloodier layout [--json]           Show positions in desktop coordinates
+  bloodier identify [DISPLAY]        Show screen numbers for two seconds
+  bloodier mirror SOURCE TARGET [--dry-run]
+  bloodier unmirror TARGET [--dry-run]
+  bloodier favourite DISPLAY [--json]
+  bloodier favourite DISPLAY SLOT save|use|clear [--dry-run]
+  bloodier main DISPLAY [--dry-run]
+  bloodier move DISPLAY SIDE ANCHOR [ALIGNMENT] [--dry-run]
+  bloodier brightness DISPLAY [--json]
+  bloodier brightness DISPLAY PERCENT [--dry-run]
+  bloodier dim DISPLAY [PERCENT]      Read or set only the software layer
+  bloodier contrast DISPLAY [PERCENT] Read or set a monitor's contrast
+  bloodier input DISPLAY [--json]    Show a monitor's inputs
+  bloodier input DISPLAY INPUT [--dry-run]
+                                    Switch input, e.g. usb-c, hdmi, dp2 or 17
+  bloodier modes DISPLAY [--json]    Show the display's Quartz mode IDs
+  bloodier set DISPLAY MODE --dry-run
+  bloodier set DISPLAY MODE          Try a mode with a 15-second confirmation
+  bloodier set DISPLAY WxH[@Hz][:1x|:2x] [--dry-run]
+                                    Select one exact timing, e.g. 1440x900@59.94:2x
+  bloodier menu --json               Inspect the menu without showing it
+  bloodier menu --count              Count native menu items offscreen
+
+Use decimal IDs from list and modes. Keep applies until logout.
+Sides: left, right, above, below. Alignment: start, centre (default), end.
+Brightness and contrast use 0 to 100. Software dimming needs the menu app and stops at 10.
+The menu bar app and interactive changes require a graphical login.
+"""
+
+@derive(Copy, Eq)
+priv enum Command {
+    App, Help, Menu, MenuCount, Invalid,
+    List { json: bool },
+    Layout { json: bool },
+    Identify { display: u64 },
+    Mirror { source: u64, target: u64, dry: bool },
+    Favourites { display: u64, json: bool },
+    Favourite { action: Button, dry: bool },
+    Arrange { action: Placement, dry: bool },
+    Light { display: u64, wanted: Option<u64>, dry: bool, json: bool, method: u64 },
+    Input { display: u64, wanted: Option<u64>, dry: bool, json: bool },
+    Modes { display: u64, json: bool },
+    Set { display: u64, mode: u64, dry_run: bool },
+    Exact { display: u64, query: TimingQuery, dry: bool },
+}
+
+priv fn number(value: str) -> Option<u64> {
+    if value.is_empty() || value.len() > 10 { return .None }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n > 4294967295 { return .None }
+    .Some(n)
+}
+
+priv fn parse(args: Vec<str>) -> Command {
+    let n = args.len()
+    if n == 0 { return .App }
+    match args[0] {
+        "help" | "--help" | "-h" if n == 1 => .Help,
+        "menu" if n == 2 && args[1] == "--json" => .Menu,
+        "menu" if n == 2 && args[1] == "--count" => .MenuCount,
+        "list" if n == 1 || (n == 2 && args[1] == "--json") => .List { json: n == 2 },
+        "layout" if n == 1 || (n == 2 && args[1] == "--json") => .Layout { json: n == 2 },
+        "identify" if n == 1 => .Identify { display: 0 },
+        "identify" if n == 2 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            if display == 0 { return .Invalid }
+            .Identify { display }
+        },
+        "mirror" | "unmirror" => {
+            let start = args[0] == "mirror"
+            let size: u64 = if start { 3 } else { 2 }
+            if n != size && (n != size + 1 || args[size] != "--dry-run") { return .Invalid }
+            let .Some(target) = number(args[size - 1]) else { return .Invalid }
+            let source = if start { number(args[1]) ?? 0 } else { 0 }
+            if target == 0 || (start && source == 0) { return .Invalid }
+            .Mirror { source, target, dry: n > size }
+        },
+        "favourite" if n >= 2 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            if display == 0 { return .Invalid }
+            if n == 2 || (n == 3 && args[2] == "--json") {
+                return .Favourites { display, json: n == 3 }
+            }
+            if n != 4 && (n != 5 || args[4] != "--dry-run") { return .Invalid }
+            let .Some(value) = number(args[2]) else { return .Invalid }
+            if value < 1 || value > 5 { return .Invalid }
+            let op = match args[3] {
+                "save" => SAVE, "use" => USE, "clear" => CLEAR, _ => { return .Invalid },
+            }
+            .Favourite { action: Button { op, display, value }, dry: n == 5 }
+        },
+        "main" | "move" => parse_placement(args),
+        "brightness" | "dim" | "contrast" if n >= 2 && n <= 4 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            let method = match args[0] { "dim" => 3, "contrast" => 4, _ => 0 }
+            if n == 2 || (n == 3 && args[2] == "--json") {
+                return .Light { display, wanted: .None, dry: false, json: n == 3, method }
+            }
+            let .Some(percent) = number(args[2]) else { return .Invalid }
+            if percent > 100 || (n == 4 && args[3] != "--dry-run") { return .Invalid }
+            .Light { display, wanted: .Some(percent), dry: n == 4, json: false, method }
+        },
+        "input" if n >= 2 && n <= 4 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            if n == 2 || (n == 3 && args[2] == "--json") {
+                return .Input { display, wanted: .None, dry: false, json: n == 3 }
+            }
+            if n == 4 && args[3] != "--dry-run" { return .Invalid }
+            let .Some(code) = input_code(args[2]) else { return .Invalid }
+            .Input { display, wanted: .Some(code), dry: n == 4, json: false }
+        },
+        "modes" if n == 2 || (n == 3 && args[2] == "--json") => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            .Modes { display, json: n == 3 }
+        },
+        "set" if n == 3 || (n == 4 && args[3] == "--dry-run") => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            if number(args[2]) is .Some(mode) { return .Set { display, mode, dry_run: n == 4 } }
+            let .Some(query) = timing_query(args[2]) else { return .Invalid }
+            .Exact { display, query, dry: n == 4 }
+        },
+        _ => .Invalid,
+    }
+}
+
+priv fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn list_displays(json: bool) needs { DisplayAPI, LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+    let displays: Vec<Display> = []
+    for i in 0..platform_count() {
+        let d = read_display(i)
+        d.brightness = brightness_for(platform_panel(i))
+        if json {
+            displays.push(move d)
+        } else {
+            let suffix = if d.brightness is .Some(level) {
+                "  ${light_title(level)} ${level.percent}%"
+            } else { "" }
+            line("${d.id}  ${display_label(d)}  ${summary(d.current)}  [${d.current.id}] at (${d.x}, ${d.y})$suffix")?
+        }
+    }
+    if json { line(std.json.encode(displays))? }
+    else if platform_count() == 0 { line("No displays online.")? }
+}
+
+priv fn list_modes(s: Screen, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        line(std.json.encode(s.modes))?
+        return
+    }
+    line("${display_label(s.display)} · * current")?
+    let ambiguous = ambiguous_ids(s.modes)
+    for m in s.modes {
+        let mark = if m == s.display.current { "*" } else { " " }
+        let note = if !selectable(m) { " · unavailable" }
+                   else if ambiguous.contains(m.id) { " · ambiguous ID" } else { "" }
+        line("$mark ${m.id}  ${summary(m)} · ${m.pixel_width} × ${m.pixel_height} px$note")?
+    }
+}
+
+priv fn light_command(panel: Panel, wanted: Option<u64>, dry: bool, json: bool, method: u64) -> u8
+    needs { LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(level) = read_method(panel, method) else {
+        std.sys.Stdio.eprintln("No independent ${if method == 4 { "contrast" } else { "brightness" }} control for this display.")
+        return 1
+    }
+    if wanted is .Some(value) {
+        let actual = adjust(panel.id, level, value, dry)
+        if actual == -3 {
+            std.sys.Stdio.eprintln("Choose a level between ${level.minimum} and 100.")
+            return 2
+        }
+        if actual == -2 {
+            std.sys.Stdio.eprintln("Open BloodierDisplay to use software dimming.")
+            return 1
+        }
+        if actual < 0 || actual > 100 {
+            std.sys.Stdio.eprintln("Could not verify the change. Check the display and try again.")
+            return 1
+        }
+        if dry {
+            line("Preview only: ${light_title(level)} ${level.percent}% → $value%")?
+        } else {
+            line("${light_title(level)}: $actual%")?
+        }
+    } else if json {
+        line(std.json.encode(level))?
+    } else {
+        line("${light_title(level)}: ${level.percent}%")?
+    }
+    0
+}
+
+priv fn input_command(panel: Panel, wanted: Option<u64>, dry: bool, json: bool) -> u8
+    needs { UI, DisplayAPI, LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(state) = read_inputs(panel) else {
+        std.sys.Stdio.eprintln("This display does not report an input.")
+        return 1
+    }
+    let .Some(code) = wanted else {
+        if json { line(std.json.encode(state))?; return 0 }
+        for c in state.choices { line("${if c.code == state.current { "*" } else { " " }} ${c.code}  ${c.name}")? }
+        if !state.listed { line("Common inputs. This monitor does not list its own.")? }
+        return 0
+    }
+    let name = shown_input(state, code)
+    let now = shown_input(state, state.current)
+    if state.listed && ![c.code for c in state.choices].contains(code) {
+        std.sys.Stdio.eprintln("This monitor lists only ${choice_names(state.choices)}.")
+        return 1
+    }
+    if code == state.current { line("Already on $name.")?; return 0 }
+    if dry { line("Preview only: $now → $name")?; return 0 }
+    match set_input(panel.id, code) {
+        .Done => { line("Input: $name")?; return 0 },
+        .Silent => { line("Asked for $name. The monitor stopped answering, which is normal once it leaves this Mac.")?; return 0 },
+        .Stayed => std.sys.Stdio.eprintln("The monitor still reports $now. Check that something is connected to $name."),
+        .Refused => std.sys.Stdio.eprintln("The monitor did not accept $name."),
+    }
+    1
+}
+
+priv fn run(cmd: Command) -> u8 needs { DisplayAPI, UI, LightAPI, VirtualAPI, KeyboardAPI, Driver, LayoutDriver, MirrorDriver, Slots, LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+    match cmd {
+        .App => { return run_app() },
+        .Invalid => { std.sys.Stdio.eprintln(HELP); return 2 },
+        .Help => { line(HELP)?; return 0 },
+        .Menu => { line(std.json.encode(menu_rows(false)))?; return 0 },
+        .MenuCount => { line("${inspect_menu()}")?; return 0 },
+        _ => (),
+    }
+    if platform_scan() < 0 {
+        std.sys.Stdio.eprintln("Quartz could not list displays.")
+        return 1
+    }
+    let id = match cmd {
+        .List { json } => { list_displays(json)?; return 0 },
+        .Identify { display } => {
+            if identify(display, true) { return 0 }
+            std.sys.Stdio.eprintln("No matching active, unmirrored display.")
+            return 1
+        },
+        .Layout { json } => {
+            let tiles = desktop()
+            if json { line(std.json.encode(tiles))? } else { line(describe_layout(tiles))? }
+            return 0
+        },
+        .Arrange { action, dry } => {
+            let result = arrange(desktop(), action, dry)
+            if result.code == 0 { line(result.message)? }
+            else { std.sys.Stdio.eprintln(result.message) }
+            return result.code
+        },
+        .Light { display, wanted, dry, json, method } => {
+            if find_panel(display) is .Some(p) { return light_command(p, wanted, dry, json, method)? }
+            std.sys.Stdio.eprintln("No online display with ID $display.")
+            return 1
+        },
+        .Input { display, wanted, dry, json } => {
+            if find_panel(display) is .Some(p) { return input_command(p, wanted, dry, json)? }
+            std.sys.Stdio.eprintln("No online display with ID $display.")
+            return 1
+        },
+        .Mirror { source, target, dry } => {
+            return report(mirror_change(links(), source, target, dry))?
+        },
+        .Favourites { display, .. } => display,
+        .Favourite { action, .. } => action.display,
+        .Set { display, .. } => display,
+        .Exact { display, .. } => display,
+        .Modes { display, .. } => display,
+        _ => { return 2 },
+    }
+    let .Some(screen) = find_display(id) else {
+        std.sys.Stdio.eprintln("No online display with ID $id.")
+        return 1
+    }
+    if cmd is .Favourite { action, dry } { return report(favourite(screen, action, dry))? }
+    if cmd is .Favourites { json, .. } {
+        let uuid = platform_identity(id)
+        if uuid.is_empty() { return report(refused("No unique display identity."))? }
+        let slots = saved_modes(screen, uuid)
+        if json { line(std.json.encode(slots))? }
+        else { for slot in slots { line("${slot.slot}  ${slot.title}")? } }
+        return 0
+    }
+    if cmd is .Exact { query, dry, .. } {
+        let .Some(mode) = exact_mode(screen.modes, query) else {
+            return report(refused("No unique desktop timing matches. Check modes $id and choose an exact mode ID."))?
+        }
+        return report(switch_mode(screen, mode, dry))?
+    }
+    if cmd is .Set { mode, dry_run, .. } {
+        let result = switch_mode(screen, mode, dry_run)
+        if result.code == 0 { line(result.message)? }
+        else { std.sys.Stdio.eprintln(result.message) }
+        return result.code
+    }
+    if cmd is .Modes { json, .. } { list_modes(screen, json)? }
+    0
+}
+
+priv fn report(result: Outcome) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if result.code == 0 { line(result.message)? }
+    else { std.sys.Stdio.eprintln(result.message) }
+    result.code
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, DisplayAPI, LightAPI, VirtualAPI, KeyboardAPI, UI, Quartz, MacLights, Desktop, MacMirrors, MacSlots } {
+            let pool = LightAPI.pool()
+            defer LightAPI.drain(pool)
+            run(parse(std.os.args()))?
+        }
+    }
+}

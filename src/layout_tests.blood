@@ -1,0 +1,182 @@
+namespace bloodier
+
+priv fn pair() -> Vec<Tile> {
+    [
+        Tile { id: 1, x: 0, y: 0, width: 1440, height: 900, main: true, active: true, mirrored: false },
+        Tile { id: 2, x: 1440, y: 0, width: 1920, height: 1080, main: false, active: true, mirrored: false },
+    ]
+}
+
+test "all four edges preserve shared desktop coordinates" {
+    let v = pair()
+    let left = place_in(v, Placement { display: 2, anchor: 1, side: LEFT }).get()?
+    assert left[1].x == -1920 && left[1].y == -90
+    let right = place_in(v, Placement { display: 2, anchor: 1, side: RIGHT, alignment: 2 }).get()?
+    assert right[1].x == 1440 && right[1].y == -180
+    let top = place_in(v, Placement { display: 2, anchor: 1, side: ABOVE, alignment: 0 }).get()?
+    assert top[1].x == 0 && top[1].y == -1080
+    let bottom = place_in(v, Placement { display: 2, anchor: 1, side: BELOW }).get()?
+    assert bottom[1].x == -240 && bottom[1].y == 900
+    assert v[1].x == 1440 && v[1].y == 0
+}
+
+test "making a different screen primary preserves all pairwise distances" {
+    let v = pair()
+    v.push(Tile { id: 3, x: 1440, y: -1080, ..v[1] })
+    let t = place_in(v, Placement { display: 3 }).get()?
+    assert !t[0].main && t[2].main
+    assert t[2].x == 0 && t[2].y == 0
+    for i in 0..v.len() {
+        for j in 0..v.len() {
+            assert v[i].x - v[j].x == t[i].x - t[j].x
+            assert v[i].y - v[j].y == t[i].y - t[j].y
+        }
+    }
+}
+
+test "dragging the main display keeps its status and translates the other displays" {
+    let v = pair()
+    let proposal = v.clone()
+    let action = nearest(v, 1, 3380, 90, mut proposal[..])
+    assert action.side == RIGHT && action.anchor == 2 && action.alignment == 1
+    assert proposal[0].main && proposal[0].x == 0 && proposal[0].y == 0
+    assert proposal[1].x == -1920 && proposal[1].y == -90
+}
+
+test "drag snapping selects a valid adjacent edge, not the midpoint of a screen" {
+    let v = pair()
+    let proposal = v.clone()
+    let action = nearest(v, 2, -474, -1088, mut proposal[..])
+    assert action.side == ABOVE && action.anchor == 1 && action.alignment == 2
+    assert proposal[1].x == -480 && proposal[1].y == -1080
+    assert nearest(v, 99, 0, 0, mut proposal[..]).display == 0
+    assert nearest(v, 1, 0, 0, mut proposal[..1]).display == 0
+}
+
+test "reject corner-only contact, gaps, collisions, duplicates and mirrored screens" {
+    let v = pair()
+    v[1].y = 900
+    assert !valid_layout(v)
+    v[1].y = 899
+    assert valid_layout(v)
+    v[1].x = 1441
+    assert !valid_layout(v)
+    v[1].x = 1400
+    assert !valid_layout(v)
+    v[1].x = 1440
+    v[1].id = 1
+    assert !valid_layout(v)
+    v[1].id = 2
+    v[1].mirrored = true
+    assert !valid_layout(v)
+    v[1].mirrored = false
+    v[1].active = false
+    assert !valid_layout(v)
+}
+
+test "moving the bridge in a three-display row cannot isolate an outer screen" {
+    let v = pair()
+    v.push(Tile { id: 3, x: 3360, ..v[1] })
+    assert valid_layout(v)
+    assert !place_in(v, Placement { display: 2, anchor: 1, side: LEFT }).is_some()
+    assert !place_in(v, Placement { display: 3, anchor: 1, side: RIGHT }).is_some()
+    let rows: Vec<Row> = []
+    add_positions(mut rows, v, v[1])
+    for row in rows {
+        if row.placement is .Some(action) { assert place_in(v, action).is_some() }
+    }
+}
+
+test "menu skips duplicate alignments for same-sized screens" {
+    let v = pair()
+    v[1].height = 900
+    v[1].width = 1440
+    let rows: Vec<Row> = []
+    add_positions(mut rows, v, v[1])
+    assert rows.len() == 5
+    assert rows[0].title == "Make Main Display"
+    assert rows[1].title == "Move Display"
+    assert rows[2].title == "Left of Display #1"
+    assert rows[3].title == "Above Display #1"
+    assert rows[4].title == "Below Display #1"
+}
+
+test "layout command grammar never turns an invalid dry run into a live move" {
+    assert parse(["layout", "--json"]) == Command.Layout { json: true }
+    assert parse(["identify"]) == Command.Identify { display: 0 }
+    assert parse(["identify", "2"]) == Command.Identify { display: 2 }
+    assert parse(["identify", "0"]) == Command.Invalid
+    assert parse(["identify", "no"]) == Command.Invalid
+    let action = Placement { display: 2, anchor: 1, side: ABOVE, alignment: 0 }
+    assert parse(["move", "2", "above", "1", "start", "--dry-run"]) ==
+        Command.Arrange { action, dry: true }
+    assert parse(["main", "2", "--dry-run"]) is .Arrange { dry: true, .. }
+    assert parse(["main", "1", "--dryrun"]) == Command.Invalid
+    assert parse(["move", "2", "next", "1"]) == Command.Invalid
+    assert parse(["move", "2", "above", "1", "--dryrun"]) == Command.Invalid
+    assert parse(["move", "2", "left", "1", "centre", "extra"]) == Command.Invalid
+    assert parse(["move", "2", "right", "--dry-run"]) == Command.Invalid
+}
+
+priv layer DeskTest(move keep: bool, move failure: u64): LayoutDriver needs { std.sys.Stdio } {
+    fn apply(before: [Tile], after: [Tile], session: bool) -> i32 {
+        let scope = if session { "session" } else { "app" }
+        std.sys.Stdio.eprintln("${before[1].x}>${after[1].x} $scope")
+        if failure == 1 && before[1].x == 1440 { return -1 }
+        if failure == 2 && session { return 1001 }
+        if failure == 3 && after[1].x == 1440 { return -1 }
+        0
+    }
+    fn confirm(_description: str) -> bool {
+        std.sys.Stdio.eprintln("ask")
+        keep
+    }
+}
+
+test "unchanged, missing and dry-run layouts do not touch Quartz" {
+    provide { std.sys.Stdio.Capture, DeskTest(true, 0) } {
+        let v = pair()
+        assert arrange(v, Placement { display: 1 }, false).code == 0
+        assert arrange(v, Placement { display: 2 }, true).code == 0
+        assert arrange(v, Placement { display: 2, anchor: 2, side: LEFT }, false).code == 1
+        assert arrange(v, Placement { display: 12 }, false).code == 1
+        v[0].mirrored = true
+        assert arrange(v, Placement { display: 2 }, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "an expired layout preview restores the exact starting coordinates" {
+    provide { std.sys.Stdio.Capture, DeskTest(false, 0) } {
+        assert arrange(pair(), Placement { display: 2 }, false).code == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "1440>0 app\nask\n0>1440 app\n"
+    }
+}
+
+test "a confirmed layout promotes only the expected preview to the session" {
+    provide { std.sys.Stdio.Capture, DeskTest(true, 0) } {
+        assert arrange(pair(), Placement { display: 2 }, false).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "1440>0 app\nask\n0>0 session\n"
+    }
+}
+
+test "a stale layout aborts without applying anything else" {
+    provide { std.sys.Stdio.Capture, DeskTest(true, 1) } {
+        assert arrange(pair(), Placement { display: 2 }, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "1440>0 app\n"
+    }
+}
+
+test "a failed session commit attempts restoration" {
+    provide { std.sys.Stdio.Capture, DeskTest(true, 2) } {
+        assert arrange(pair(), Placement { display: 2 }, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "1440>0 app\nask\n0>0 session\n0>1440 app\n"
+    }
+}
+
+test "a topology change during confirmation does not claim a successful restore" {
+    provide { std.sys.Stdio.Capture, DeskTest(false, 3) } {
+        let report = arrange(pair(), Placement { display: 2 }, false)
+        assert report.code == 1 && report.message.contains("Could not verify")
+    }
+}

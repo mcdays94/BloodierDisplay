@@ -1,0 +1,335 @@
+namespace bloodier
+
+priv fn mirror_pair() -> Vec<MirrorInfo> {
+    [
+        MirrorInfo { display: 7, source: 0, active: true, mirrored: false, fixed: false },
+        MirrorInfo { display: 9, source: 0, active: true, mirrored: false, fixed: false },
+    ]
+}
+
+priv layer TrialMirror(move keep: bool, move fail: u64): MirrorDriver needs { std.sys.Stdio } {
+    fn apply(target: u64, source: u64, phase: u64) -> i32 {
+        std.sys.Stdio.eprintln("$target<$source:$phase")
+        if phase == 0 && fail == 1 { return -1 }
+        if phase == 0 && fail == 2 { return -2 }
+        if phase == 1 && fail == 3 { return 1001 }
+        if phase == 2 && fail == 4 { return -1 }
+        0
+    }
+
+    fn confirm(_message: str) -> bool {
+        std.sys.Stdio.eprintln("confirm")
+        keep
+    }
+}
+
+test "mirror and favourite commands reject every misplaced write flag" {
+    assert parse(["mirror", "7", "9", "--dry-run"]) == Command.Mirror { source: 7, target: 9, dry: true }
+    assert parse(["unmirror", "9"]) == Command.Mirror { source: 0, target: 9, dry: false }
+    assert parse(["mirror", "0", "7"]) == Command.Invalid
+    assert parse(["mirror", "7", "9", "--dryrun"]) == Command.Invalid
+    assert parse(["unmirror", "7", "9"]) == Command.Invalid
+    assert parse(["unmirror", "7", "--dry-run", "1"]) == Command.Invalid
+    assert parse(["favourite", "7", "5", "save", "--dry-run"]) == Command.Favourite {
+        action: Button { op: SAVE, display: 7, value: 5 }, dry: true,
+    }
+    assert parse(["favourite", "7", "0", "save"]) == Command.Invalid
+    assert parse(["favourite", "7", "6", "use"]) == Command.Invalid
+    assert parse(["favourite", "7", "1", "clear", "--dryrun"]) == Command.Invalid
+    assert parse(["favourite", "7", "1", "delete"]) == Command.Invalid
+}
+
+test "guest mirror and extend are absent from menus and cannot reach Quartz" {
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 0) } {
+        let v = mirror_pair()
+        v[0].restricted = true
+        v[1].restricted = true
+        let rows: Vec<Row> = []
+        add_mirrors(mut rows, v, v[0])
+        assert rows.is_empty()
+        assert mirror_change(v, 7, 9, true).code == 1
+        assert mirror_change(v, 7, 9, false).message.contains("physical Mac")
+        v[1].source = 7
+        v[1].mirrored = true
+        assert mirror_change(v, 0, 9, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a physical Mac cannot clone the app's virtual desktop in either direction" {
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 0) } {
+        let v = mirror_pair()
+        v[0].unviewed = true
+        let rows: Vec<Row> = []
+        add_mirrors(mut rows, v, v[0])
+        add_mirrors(mut rows, v, v[1])
+        assert rows.is_empty()
+        assert mirror_change(v, 7, 9, false).code == 1
+        assert mirror_change(v, 9, 7, false).code == 1
+        assert mirror_change(v, 7, 9, true).message.contains("virtual screen")
+        v.push(MirrorInfo { display: 11, ..v[1] })
+        assert mirror_change(v, 9, 11, true).code == 0
+        v[1].source = 7
+        v[1].mirrored = true
+        assert mirror_change(v, 0, 9, false).code == 1
+        v[0].unviewed = false
+        v[1].unviewed = true
+        assert mirror_change(v, 0, 9, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "drag tracking includes left drag, mouse up and key down but not mouse moved" {
+    assert DRAG_EVENTS == 1092
+}
+
+test "dry runs and unsafe mirror targets never start a transaction" {
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 0) } {
+        let v = mirror_pair()
+        assert mirror_change(v, 7, 9, true).code == 0
+        assert mirror_change(v, 7, 7, false).code == 1
+        assert mirror_change(v, 7, 10, false).code == 1
+        assert mirror_change(v, 0, 9, false).code == 1
+        v[1].fixed = true
+        assert mirror_change(v, 7, 9, false).code == 1
+        v[1].fixed = false
+        v[0].source = 9
+        assert mirror_change(v, 7, 9, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "keep commits only the chosen source and target" {
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 0) } {
+        assert mirror_change(mirror_pair(), 7, 9, false).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "9<7:0\nconfirm\n9<7:1\n"
+    }
+}
+
+test "an inactive receiving screen can be extended and a time-out restores the mirror" {
+    let v = mirror_pair()
+    v[1].source = 7
+    v[1].active = false
+    v[1].mirrored = true
+    let rows: Vec<Row> = []
+    add_mirrors(mut rows, v, v[1])
+    assert row_action(rows[1]).button == Button { op: MIRROR, display: 9 }
+    provide { std.sys.Stdio.Capture, TrialMirror(false, 0) } {
+        assert mirror_change(v, 0, 9, false).code == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "9<0:0\nconfirm\n9<0:2\n"
+    }
+}
+
+test "rejected, adjusted and failed mirror previews take distinct recovery paths" {
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 1) } {
+        assert mirror_change(mirror_pair(), 7, 9, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "9<7:0\n"
+    }
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 2) } {
+        assert mirror_change(mirror_pair(), 7, 9, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "9<7:0\n9<7:2\n"
+    }
+    provide { std.sys.Stdio.Capture, TrialMirror(true, 3) } {
+        assert mirror_change(mirror_pair(), 7, 9, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "9<7:0\nconfirm\n9<7:1\n9<7:2\n"
+    }
+    provide { std.sys.Stdio.Capture, TrialMirror(false, 4) } {
+        assert mirror_change(mirror_pair(), 7, 9, false).message.contains("Could not verify")
+    }
+}
+
+test "favourites follow timings after reconnect, never a reused numeric ID" {
+    let s = fixture()
+    let key = fingerprint(s.display.current)
+    assert resolve_saved(s.modes, key).get()?.id == 11
+    s.modes[0].id = 84
+    s.modes[1].id = 11
+    assert resolve_saved(s.modes, key).get()?.id == 84
+    s.modes[0].pixel_width = 1440
+    assert resolve_saved(s.modes, key) is .None
+    assert favourite_key("a", 1) != favourite_key("b", 1)
+    assert favourite_key("a", 1) != favourite_key("a", 2)
+}
+
+test "favourites refuse ambiguous, malformed, missing or unusable timings" {
+    let s = fixture()
+    let key = fingerprint(s.display.current)
+    assert resolve_saved(s.modes, "") is .None
+    assert resolve_saved(s.modes, "11") is .None
+    s.modes[1].millihertz = 120000
+    assert resolve_saved(s.modes, key) is .None
+    s.modes[1].millihertz = 90000
+    s.modes[1].id = 11
+    assert resolve_saved(s.modes, key) is .None
+    s.modes[1].id = 12
+    s.modes[0].usable = false
+    assert resolve_saved(s.modes, key) is .None
+}
+
+test "opt-in shortcuts have distinct physical keys and bounded steps" {
+    assert modifiers(0) == 0 && modifiers(3) == 0
+    assert modifiers(1) != 0 && modifiers(2) != 0 && modifiers(1) != modifiers(2)
+    for i in 1..=KEY_COUNT {
+        assert key_code(i) < 128
+        for j in 1..i { assert key_code(j) != key_code(i) }
+    }
+    assert chosen_keys(4, 2) == [4u64] && chosen_keys(0, 0).len() == KEY_COUNT
+    assert step_light(Brightness { method: "native", percent: 2 }, false) == 0
+    assert step_light(Brightness { method: "native", percent: 99 }, true) == 100
+    assert step_light(Brightness { method: "software", percent: 12, minimum: 10 }, false) == 10
+    assert step_light(Brightness { method: "ddc", percent: 65 }, false) == 60
+}
+
+test "macOS screenshot keys cannot be registered, chosen or bulk assigned" {
+    assert !registrable(5, 2) && !registrable(6, 2)
+    assert registrable(5, 1) && registrable(6, 1) && registrable(4, 2) && registrable(7, 2)
+    assert !registrable(1, 0) && !registrable(8, 1)
+    assert chosen_keys(0, 1).len() == 7
+    assert chosen_keys(0, 2) == [1u64, 2, 3, 4, 7]
+    provide { std.sys.Stdio.Capture, KeyTest(false, true) } {
+        assert replace_key(5, 2, 0, 0) is .None
+        assert replace_key(6, 2, 1, 77) is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        // An earlier version may have saved the unsafe choice. It can change.
+        assert replace_key(5, 0, 2, 0) == .Some(0)
+        assert replace_key(6, 1, 2, 0) == .Some(42)
+        assert std.sys.Stdio.Capture.stderr_text()? == "save 5 0\nreserve 6 1\nsave 6 1\n"
+    }
+    let rows: Vec<Row> = []
+    shortcut_rows(mut rows, [KeyState { id: 5, choice: 2, conflict: true }, KeyState { id: 7, choice: 2 }], 0, "")
+    let blocked = 0u64
+    for row in rows {
+        assert row_action(row).button.value != 17
+        if row.title == "⌃⇧⌘3" { blocked += 1; assert row.kind == "label" && row.detail.contains("screenshots") }
+        if row.title == "Favourite 3" { assert row.detail.contains("Off, macOS") }
+        if row.button == .Some(Button { op: SHORTCUT, value: 15 }) { assert row.title == "Off" && row.selected }
+        if row.title == "⌃⇧⌘5" { assert row.selected && row.button == .Some(Button { op: SHORTCUT, value: 23 }) }
+    }
+    assert blocked == 1
+}
+
+test "shortcut targeting includes the top pixel and excludes the next screen" {
+    let panel = rect(0.0, 0.0, 1512.0, 949.0)
+    let above = rect(0.0, 949.0, 1280.0, 800.0)
+    let edge = Point { x: 320.0, y: 949.0 }
+    assert contains_point(panel, edge)
+    assert !contains_point(above, edge)
+    assert contains_point(panel, Point { x: 0.0, y: 939.0 })
+    assert !contains_point(panel, Point { x: 320.0, y: 0.0 })
+    assert !contains_point(panel, Point { x: 1512.0, y: 939.0 })
+}
+
+test "three-display map uses the same snap target as the CLI at a shared edge" {
+    let v = pair()
+    v.push(Tile { id: 3, x: 3360, ..v[1] })
+    let map = canvas_map(v)
+    let left = mapped(map, v[0])
+    let centre = mapped(map, v[1])
+    let edge = Point { x: centre.x, y: centre.y + centre.height / 2.0 }
+    assert contains_point(centre, edge)
+    assert !contains_point(left, Point { x: left.x + left.width, y: edge.y })
+    let preview = v.clone()
+    let move_to = nearest(v, 3, -1920, -90, mut preview[..])
+    assert move_to == Placement { display: 3, anchor: 1, side: LEFT }
+    assert parse(["move", "3", "left", "1", "--dry-run"]) == Command.Arrange { action: move_to, dry: true }
+    assert preview[2].x == -1920 && preview[2].y == -90
+}
+
+test "offscreen AppKit builds the multi-screen menu and retains exact actions" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let v = pair()
+        v.push(Tile { id: 3, x: 3360, ..v[1] })
+        let rows: Vec<Row> = [Row { depth: 0, title: "Arrangement", kind: "canvas", layout: .Some(v.clone()) }]
+        for t in v { add_positions(mut rows, v, t) }
+        let mirrors = mirror_pair()
+        add_mirrors(mut rows, mirrors, mirrors[0])
+        let menu = new_menu(ns("Fixture"))
+        let owner = controller()
+        assert owner.raw != 0
+        build_menu(menu, owner, rows)
+        assert count_items(menu) == rows.len()
+        let child = UI.child(UI.item(menu, UI.size(menu) - 1)).get()?
+        let action = get_action(UI.item(child, 0))
+        assert action.button == Button { op: MIRROR, display: 9, value: 7 }
+        let original = MenuAction { button: Button { op: POSITION }, placement: Placement { display: 3, anchor: 1, side: ABOVE } }
+        let sender = UI.auto(UI.create(UI.object_class()))
+        keep_action(sender, original)
+        assert get_action(sender).placement == original.placement
+        UI.clear(menu)
+        assert count_items(menu) == 0
+    }
+}
+
+priv layer KeyTest(move conflict: bool, move can_save: bool): ShortcutIO needs { std.sys.Stdio } {
+    fn reserve(id: u64, choice: u64) -> u64 {
+        std.sys.Stdio.eprintln("reserve $id $choice")
+        if conflict { 0 } else { 42 }
+    }
+    fn release(ref: u64) -> bool { std.sys.Stdio.eprintln("release $ref"); true }
+    fn save(id: u64, choice: u64) -> bool {
+        std.sys.Stdio.eprintln("save $id $choice")
+        can_save
+    }
+}
+
+test "a shortcut conflict never drops the previous reservation" {
+    provide { std.sys.Stdio.Capture, KeyTest(true, true) } {
+        assert replace_key(1, 2, 1, 77) is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "reserve 1 2\n"
+    }
+}
+
+test "a failed preference write releases only the new key and restores the old preference" {
+    provide { std.sys.Stdio.Capture, KeyTest(false, false) } {
+        assert replace_key(1, 2, 1, 77) is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "reserve 1 2\nsave 1 2\nrelease 42\nsave 1 1\n"
+    }
+}
+
+test "shortcut replacement and removal do not register an off chord" {
+    provide { std.sys.Stdio.Capture, KeyTest(false, true) } {
+        assert replace_key(1, 2, 1, 77) == .Some(42)
+        assert replace_key(1, 2, 2, 42) == .Some(42)
+        assert replace_key(1, 0, 2, 42) == .Some(0)
+        assert std.sys.Stdio.Capture.stderr_text()? == "reserve 1 2\nsave 1 2\nrelease 77\nsave 1 0\nrelease 42\n"
+    }
+}
+
+priv layer TestSlots: Slots needs { std.sys.Stdio } {
+    fn load(key: str) -> str {
+        if key == "favourite.v1.A.2" { return "1440:900:2880:1800:59940" }
+        ""
+    }
+    fn write(key: str, value: str) -> bool {
+        std.sys.Stdio.eprintln("$key=$value")
+        true
+    }
+}
+
+test "saving, clearing and dry runs are scoped to one display and slot" {
+    provide { std.sys.Stdio.Capture, Recorder(false, 0), TestSlots } {
+        let s = fixture()
+        let save = Button { op: SAVE, display: 7, value: 1 }
+        let clear = Button { op: CLEAR, ..save }
+        assert edit_slot(s, "A", save, true).code == 0
+        assert edit_slot(s, "A", clear, true).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert edit_slot(s, "A", save, false).code == 0
+        assert edit_slot(s, "A", clear, false).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "favourite.v1.A.1=1440:900:2880:1800:120000\nfavourite.v1.A.1=\n"
+    }
+}
+
+test "a favourite uses the regular preview, confirmation and rollback driver" {
+    provide { std.sys.Stdio.Capture, Recorder(false, 0), TestSlots } {
+        let action = Button { op: USE, display: 7, value: 2 }
+        assert edit_slot(fixture(), "B", action, false).code == 1
+        assert edit_slot(fixture(), "A", action, true).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert edit_slot(fixture(), "A", action, false).code == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>11 app\n"
+    }
+}

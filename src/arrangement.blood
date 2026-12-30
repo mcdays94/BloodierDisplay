@@ -1,0 +1,105 @@
+namespace bloodier
+
+priv service LayoutDriver {
+    fn apply(before: [Tile], after: [Tile], session: bool) -> i32
+    fn confirm(description: str) -> bool
+}
+
+priv layer Desktop: LayoutDriver needs { DisplayAPI, UI } {
+    fn apply(before: [Tile], after: [Tile], session: bool) -> i32 {
+        platform_arrange(before, after, session)
+    }
+    fn confirm(description: str) -> bool { ask_keep(description) }
+}
+
+priv fn desktop() -> Vec<Tile> needs { DisplayAPI } {
+    let tiles = Vec.with_capacity<Tile>(platform_count())
+    for i in 0..platform_count() { tiles.push(platform_tile(i)) }
+    move tiles
+}
+
+priv fn describe_layout(tiles: [Tile]) -> str {
+    if tiles.is_empty() { return "No displays online." }
+    let body = ""
+    for t in tiles {
+        if !body.is_empty() { body.push("\n") }
+        body.push("#${t.id}  ${t.width} × ${t.height} at (${t.x}, ${t.y})")
+        if t.main { body.push(" · Main") }
+        if t.mirrored { body.push(" · Mirrored") }
+        if !t.active { body.push(" · Inactive") }
+    }
+    move body
+}
+
+priv fn layout_failure(code: i32) -> str {
+    match code {
+        -1 => "The connected screens or their positions changed. Reopen the display menu.",
+        -2 => "Quartz reported different positions. Check the current layout in Displays.",
+        -3 => "Quartz adjusted the requested layout. The previous positions were restored.",
+        _ => "Quartz could not arrange these displays. Error $code.",
+    }
+}
+
+priv fn rejected_layout(code: i32) -> Outcome {
+    if code == -2 { return unresolved_preview(layout_failure(code)) }
+    refused(layout_failure(code))
+}
+
+priv fn arrange(tiles: [Tile], action: Placement, dry: bool) -> Outcome needs { LayoutDriver } {
+    if !valid_layout(tiles) {
+        return refused("Arrange active, extended displays only. Check mirroring and connections.")
+    }
+    if !layout_index(tiles, action.display).is_some() ||
+       (action.side != PRIMARY && !layout_index(tiles, action.anchor).is_some()) {
+        return refused("Display not found. Use layout to see the connected display IDs.")
+    }
+    if action.display == action.anchor { return refused("Choose two different displays.") }
+    let .Some(target) = place_in(tiles, action) else {
+        return refused("This placement would overlap or disconnect screens. Try another edge or alignment.")
+    }
+    let description = describe_layout(target)
+    let changed = false
+    for i in 0..tiles.len() { if tiles[i] != target[i] { changed = true } }
+    if dry { return Outcome { code: 0, message: "Preview only:\n$description" } }
+    if !changed { return Outcome { code: 0, message: "Layout already in use." } }
+
+    let preview = LayoutDriver.apply(tiles, target, false)
+    if preview != 0 { return rejected_layout(preview) }
+    let kept = LayoutDriver.confirm(description)
+    let saved: i32 = 0
+    if kept {
+        saved = LayoutDriver.apply(target, target, true)
+        if saved == 0 { return Outcome { code: 0, message: "Kept until logout:\n$description" } }
+    }
+    let undo = LayoutDriver.apply(target, tiles, false)
+    if undo != 0 { return unresolved_preview("Could not verify the previous layout. ${layout_failure(undo)}") }
+    if kept { return refused("Restored the original layout. ${layout_failure(saved)}") }
+    Outcome { code: 3, message: "Restored the original layout." }
+}
+
+priv fn parse_placement(args: Vec<str>) -> Command {
+    let n = args.len()
+    if n < 2 { return .Invalid }
+    let .Some(display) = number(args[1]) else { return .Invalid }
+    if display == 0 { return .Invalid }
+    let dry = args[n - 1] == "--dry-run"
+    let count = if dry { n - 1 } else { n }
+    if args[0] == "main" {
+        if count != 2 { return .Invalid }
+        return .Arrange { action: Placement { display }, dry }
+    }
+    if count != 4 && count != 5 { return .Invalid }
+    let side: u64 = match args[2] {
+        "left" => LEFT, "right" => RIGHT, "above" => ABOVE, "below" => BELOW,
+        _ => { return .Invalid },
+    }
+    let .Some(anchor) = number(args[3]) else { return .Invalid }
+    if anchor == 0 { return .Invalid }
+    let alignment: u64 = if count == 4 { 1 } else {
+        match args[4] {
+            "start" => 0, "centre" | "center" => 1, "end" => 2,
+            _ => { return .Invalid },
+        }
+    }
+    .Arrange { action: Placement { display, anchor, side, alignment }, dry }
+}

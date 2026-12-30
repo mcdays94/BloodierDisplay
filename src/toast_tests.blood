@@ -1,0 +1,156 @@
+namespace bloodier
+
+// These tests build the panel offscreen and never order it in.
+
+@derive(Copy)
+priv struct ToastParts { icon: QuartzRef, track: QuartzRef, level: QuartzRef, value: QuartzRef, name: QuartzRef }
+
+priv fn named_parts(panel: QuartzRef) -> ToastParts needs { UI, DisplayAPI } {
+    let parts = toast_parts(panel)
+    let track = DisplayAPI.at(parts, 1)
+    ToastParts { icon: DisplayAPI.at(parts, 0), track, level: DisplayAPI.at(UI.children(track), 0),
+                 value: DisplayAPI.at(parts, 2), name: DisplayAPI.at(parts, 3) }
+}
+
+test "the toast sits low, centred and inside every desktop" {
+    // A Dell to the right of the main screen, with and without its menu bar.
+    let wide = toast_frame(rect(1512.0, -98.0, 1920.0, 1050.0), TOAST_WIDTH)
+    assert wide.width == 300.0 && wide.height == 54.0
+    assert wide.x == 2322.0 && wide.y == 106.0
+    for area in [rect(0.0, 0.0, 400.0, 270.0), rect(-960.0, 40.0, 960.0, 500.0), rect(10.0, 20.0, 240.0, 60.0)] {
+        let r = toast_frame(area, TOAST_WIDTH)
+        assert r.x >= area.x && r.x + r.width <= area.x + area.width
+        assert r.y >= area.y + 8.0 && r.y + r.height <= area.y + area.height + 2.0
+        assert r.x == r.x.round() && r.y == r.y.round()
+    }
+}
+
+test "the level bar matches the percentage and stays inside its track" {
+    assert toast_level(168.0, 0) == 0.0 && toast_level(168.0, 50) == 84.0
+    assert toast_level(168.0, 100) == 168.0 && toast_level(168.0, 140) == 168.0
+}
+
+test "each brightness method has its own symbol, and macOS has both" {
+    assert toast_symbol(1) == toast_symbol(2)
+    assert toast_symbol(3) != toast_symbol(1) && toast_symbol(4) != toast_symbol(1) && toast_symbol(4) != toast_symbol(3)
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        for method in 1u64..=4 {
+            assert UI.symbol(UI.image_class(), ns(toast_symbol(method)), ns("Brightness")).is_some()
+        }
+    }
+}
+
+test "a repeated change updates one panel and never overlaps its parts" {
+    provide { UI, DisplayAPI, VirtualAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let panel = toast_panel(rect(40.0, 40.0, 300.0, 54.0)).get()?
+        let p = named_parts(panel)
+        let track = UI.bounds(p.track)
+        let value = UI.bounds(p.value)
+        let icon = UI.bounds(p.icon)
+        assert icon.x + icon.width < track.x && track.x + track.width < value.x
+        assert value.x + value.width <= 300.0 && track.width > 120.0
+        let name = UI.bounds(p.name)
+        assert name.y >= track.y + track.height && name.y + name.height <= 54.0
+        assert icon.x + icon.width < name.x && name.x + name.width < value.x
+        let long = "A Conference Room Projector With a Very Long Name"
+        for percent in [100u64, 65, 5, 0] {
+            draw_toast(panel, long, percent, if percent == 65 { 3 } else { 1 }, false)
+            assert quartz_text(VirtualAPI.value(p.name)) == long && UI.bounds(p.name) == name
+            assert UI.bounds(p.level).width == toast_level(track.width, percent)
+            assert UI.bounds(p.level).height == track.height
+            assert quartz_text(VirtualAPI.value(p.value)) == "$percent%"
+        }
+        assert DisplayAPI.count(UI.children(UI.content(panel))) == 1 && DisplayAPI.count(toast_parts(panel)) == 4
+        assert DisplayAPI.count(UI.children(p.track)) == 1
+    }
+}
+
+test "clearing notices stops their timer and forgets every panel" {
+    provide { UI, DisplayAPI, TimerCheck } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let local = quartz_local()
+        clear_notices()
+        let panel = toast_panel(rect(40.0, 40.0, 300.0, 54.0)).get()?
+        let shown = DisplayAPI.array(DisplayAPI.array_class())
+        DisplayAPI.append(shown, panel)
+        DisplayAPI.set(local, shown, quartz_key(c"BDNotices"))
+        DisplayAPI.set(local, panel, quartz_key(c"BDToast"))
+        notice_timer(9.0, .Some(shown))
+        let first = quartz_get(local, c"BDNoticeTimer")
+        let main_loop = TimerCheck.main_loop()
+        // An open menu or alert must not leave a notice on the screen.
+        for mode in [UI.default_mode(), UI.modal_mode(), UI.tracking_mode()] {
+            assert TimerCheck.contains_timer(main_loop, first, global_string(mode)) == 1
+        }
+        notice_timer(9.0, .None)
+        let second = quartz_get(local, c"BDNoticeTimer")
+        assert second.raw != 0
+        let usual = global_string(UI.default_mode())
+        assert TimerCheck.contains_timer(main_loop, first, usual) == 0
+        assert TimerCheck.contains_timer(main_loop, second, usual) == 1
+        clear_notices()
+        assert TimerCheck.contains_timer(main_loop, second, usual) == 0
+        for key in [c"BDToast", c"BDNotices", c"BDNoticeTimer"] { assert quartz_get(local, key).raw == 0 }
+    }
+}
+
+test "a message shows its symbol and stays inside narrow and wide screens" {
+    provide { UI, DisplayAPI, VirtualAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let long = "Unavailable while this display is mirrored or inactive."
+        for area in [rect(1512.0, -98.0, 1920.0, 1050.0), rect(0.0, 0.0, 320.0, 200.0)] {
+            for symbol in [PROBLEM, "star.fill", "star.slash"] {
+                assert UI.symbol(UI.image_class(), ns(symbol), ns("Notice")).is_some()
+                let panel = message_panel(area, symbol, "Brightness", long).get()?
+                let frame = UI.bounds(panel)
+                assert frame.x >= area.x && frame.x + frame.width <= area.x + area.width
+                let parts = toast_parts(panel)
+                assert DisplayAPI.count(parts) == 3
+                let icon = UI.bounds(DisplayAPI.at(parts, 0))
+                let title = UI.bounds(DisplayAPI.at(parts, 1))
+                let detail = UI.bounds(DisplayAPI.at(parts, 2))
+                assert quartz_text(VirtualAPI.value(DisplayAPI.at(parts, 2))) == long
+                assert icon.x + icon.width < title.x && title.x == detail.x
+                assert title.x + title.width <= frame.width - 18.0
+                assert detail.y > 0.0 && title.y >= detail.y + detail.height && title.y + title.height < frame.height
+            }
+        }
+        // Without a detail, the title is centred on the icon.
+        let panel = message_panel(rect(0.0, 0.0, 900.0, 600.0), "star.fill", "Favourite 1 saved", "").get()?
+        let parts = toast_parts(panel)
+        assert DisplayAPI.count(parts) == 2 && UI.bounds(panel).width < TOAST_WIDTH
+        let title = UI.bounds(DisplayAPI.at(parts, 1))
+        assert (title.y + title.height / 2.0 - 27.0).abs() <= 1.0
+    }
+}
+
+test "a screen number is centred above its name, also when the name is missing" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let area = rect(1512.0, -98.0, 1920.0, 1050.0)
+        for name in ["DELL P2725HE", "", "A Conference Room Projector With a Very Long Name, Second Floor, Left Hand Wall"] {
+            for space in [area, rect(0.0, 0.0, 400.0, 270.0)] {
+                let panel = number_panel(space, 4, name).get()?
+                let frame = UI.bounds(panel)
+                assert frame.x >= space.x + 12.0 && frame.x + frame.width <= space.x + space.width - 12.0
+                assert (frame.x + frame.width / 2.0 - space.x - space.width / 2.0).abs() <= 1.0
+                let parts = toast_parts(panel)
+                assert DisplayAPI.count(parts) == (if name.is_empty() { 1u64 } else { 2u64 })
+                let number = UI.bounds(DisplayAPI.at(parts, 0))
+                assert (number.x + number.width / 2.0 - frame.width / 2.0).abs() < 0.6
+                assert number.y > 0.0 && number.y + number.height < frame.height
+                if name.is_empty() { continue }
+                let below = UI.bounds(DisplayAPI.at(parts, 1))
+                assert below.x >= 20.0 && below.x + below.width <= frame.width - 20.0
+                assert below.y > 0.0 && number.y >= below.y + below.height
+            }
+        }
+    }
+}

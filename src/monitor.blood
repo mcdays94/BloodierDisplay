@@ -1,0 +1,241 @@
+namespace bloodier
+
+// What a monitor offers over DDC besides brightness. Each reading takes about
+// 60 ms, so the menu asks only when this submenu opens.
+priv const CONTROLS: u64 = 35
+priv const CONTRAST: u64 = 36
+priv const INPUT: u64 = 37
+
+// Offered when a monitor does not list its inputs.
+priv const COMMON_INPUTS: [u64; 5] = [15, 16, 17, 18, 27]
+
+@derive(std.Json)
+priv struct InputChoice { code: u64, name: str }
+
+@derive(std.Json)
+priv struct Inputs { current: u64, listed: bool, choices: Vec<InputChoice> }
+
+// Monitor Control Command Set names for VCP 0x60. The standard has no value
+// for USB-C. Dell and others use 27.
+priv fn input_name(code: u64) -> str {
+    match code {
+        1 => "VGA 1", 2 => "VGA 2", 3 => "DVI 1", 4 => "DVI 2", 5 => "Composite 1", 6 => "Composite 2",
+        7 => "S-Video 1", 8 => "S-Video 2", 9 => "Tuner 1", 10 => "Tuner 2", 11 => "Tuner 3",
+        12 => "Component 1", 13 => "Component 2", 14 => "Component 3", 15 => "DisplayPort 1",
+        16 => "DisplayPort 2", 17 => "HDMI 1", 18 => "HDMI 2", 27 => "USB-C", _ => "Input $code",
+    }
+}
+
+// A monitor with one HDMI port needs no number after it.
+priv fn input_choices(codes: Vec<u64>) -> Vec<InputChoice> {
+    let choices: Vec<InputChoice> = []
+    for code in codes {
+        let name = input_name(code)
+        if code < 27 && name.ends_with(" 1") && !codes.contains(code + 1) { name = name[..name.len() - 2].clone() }
+        choices.push(InputChoice { code, name: move name })
+    }
+    move choices
+}
+
+// Compare names without case, spaces or hyphens. Unicode lower-casing would
+// add 32 KB to the app.
+priv fn squeeze(text: str) -> Vec<u8> {
+    [std.text.ascii_lower(text.byte(i)) for i in 0..text.len() if text.byte(i) != 32 && text.byte(i) != 45]
+}
+
+priv fn names_input(wanted: Vec<u8>, name: str) -> bool {
+    let full = squeeze(name)
+    wanted == full || (name.ends_with(" 1") && wanted == full[..full.len() - 1])
+}
+
+priv fn choice_names(choices: Vec<InputChoice>) -> str {
+    std.text.join([c.name.clone() for c in choices], ", ")
+}
+
+// Accept a number, or a name such as usb-c, hdmi, hdmi-1 or dp1.
+priv fn input_code(text: str) -> Option<u64> {
+    if number(text) is .Some(code) { return if code > 0 && code < 256 { .Some(code) } else { .None } }
+    let wanted = squeeze(text)
+    for code in 1u64..=27 {
+        let name = input_name(code)
+        if names_input(wanted, name) { return .Some(code) }
+        if name.starts_with("DisplayPort") && names_input(wanted, "DP${name[11..]}") { return .Some(code) }
+    }
+    .None
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some(c.to_u64() - 48) }
+    if c >= 65 && c <= 70 { return .Some(c.to_u64() - 55) }
+    if c >= 97 && c <= 102 { return .Some(c.to_u64() - 87) }
+    .None
+}
+
+// Find 60(1B 0F 11) inside vcp(...). None means the text stops too early to
+// tell. An empty list means the monitor does not name its inputs.
+priv fn find_inputs(text: [u8]) -> Option<Vec<u64>> {
+    let i = 0u64
+    while i + 4 <= text.len() && (text[i] != 118 || text[i + 1] != 99 || text[i + 2] != 112 || text[i + 3] != 40) { i += 1 }
+    i += 4
+    let found: Vec<u64> = []
+    let depth = 1u64
+    let code = 0u64
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if c == 40 { depth += 1 }
+        if c == 41 {
+            depth -= 1
+            if depth == 0 || (depth == 1 && code == 0x60) { return .Some(move found) }
+        }
+        let .Some(high) = hex_digit(c) else { continue }
+        if i == text.len() { return .None }
+        let .Some(low) = hex_digit(text[i]) else { continue }
+        i += 1
+        let value = high * 16 + low
+        if depth == 1 { code = value }
+        else if depth == 2 && code == 0x60 && value != 0 && !found.contains(value) { found.push(value) }
+    }
+    .None
+}
+
+// None means the monitor did not answer. Each piece holds up to 32 bytes of
+// text and an empty one marks the end. Reading stops at the end of the input
+// list, which is usually well before that.
+priv fn ask_inputs(display: u64) -> Option<Vec<u64>> needs { LightIO } {
+    let text: Vec<u8> = []
+    while text.len() < 2048 {
+        let offset = text.len()
+        let reply = ask(display, [0x83, 0xf3, (offset / 256).to_u8(), (offset % 256).to_u8()], 38)?
+        let end = reply[1].to_u64() - 0x80 + 2
+        if end == 5 { return .Some([]) }
+        for byte in reply[5..end] { text.push(byte) }
+        if find_inputs(text) is .Some(list) { return .Some(move list) }
+    }
+    .None
+}
+
+// The list never changes, so ask each monitor once while the app is open.
+priv fn known_inputs(display: u64) -> Vec<u64> needs { UI, DisplayAPI, LightIO } {
+    let uuid = platform_identity(display)
+    let key = ns("BDInputs.$uuid")
+    if !uuid.is_empty() && DisplayAPI.get(quartz_local(), key) is .Some(saved) {
+        let codes: Vec<u64> = []
+        for word in quartz_text(saved).split(" ") { if number(word) is .Some(code) { codes.push(code) } }
+        return move codes
+    }
+    let .Some(codes) = ask_inputs(display) else { return [] }
+    let text = "listed"
+    for code in codes { text.push(" $code") }
+    if !uuid.is_empty() { DisplayAPI.set(quartz_local(), ns(text), key) }
+    move codes
+}
+
+priv fn input_state(current: u64, move codes: Vec<u64>) -> Inputs {
+    let listed = !codes.is_empty()
+    if !listed { for code in COMMON_INPUTS { codes.push(code) } }
+    if current != 0 && !codes.contains(current) { codes.push(current) }
+    Inputs { current, listed, choices: input_choices(codes) }
+}
+
+priv fn shown_input(state: Inputs, code: u64) -> str {
+    for c in state.choices { if c.code == code { return c.name.clone() } }
+    input_name(code)
+}
+
+// Dell repeats the input in the high byte.
+priv fn read_input(display: u64) -> Option<u64> needs { LightIO } {
+    let now = read_vcp(display, INPUT_CODE)?
+    .Some(now.value % 256)
+}
+
+priv fn read_inputs(panel: Panel) -> Option<Inputs> needs { UI, DisplayAPI, LightIO } {
+    if !monitor_ready(panel) { return .None }
+    let current = read_input(panel.id)?
+    .Some(input_state(current, known_inputs(panel.id)))
+}
+
+@derive(Copy)
+priv enum Switch { Refused, Stayed, Done, Silent }
+
+// A monitor that has left this Mac's input can stop answering it.
+priv fn set_input(display: u64, code: u64) -> Switch needs { LightIO } {
+    let sent = false
+    let packet = vcp_change(INPUT_CODE, code)
+    for _ in 0u64..WRITES {
+        let empty: Vec<u8> = []
+        if !LightIO.monitor(display, packet, mut empty[..]) { return if sent { .Silent } else { .Refused } }
+        sent = true
+        let .Some(now) = read_input(display) else { return .Silent }
+        if now == code { return .Done }
+    }
+    .Stayed
+}
+
+priv fn has_controls(d: Display) -> bool {
+    if d.built_in { return false }
+    let .Some(level) = d.brightness else { return false }
+    // A dimmer hides how the monitor's own brightness works.
+    level.method == "ddc" || (level.method == "software" && level.percent < 100)
+}
+
+priv fn control_rows(display: u64, name: str, contrast: Option<Brightness>, inputs: Option<Inputs>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if contrast is .Some(level) {
+        rows.push(Row { depth: 0, title: light_title(level), kind: "brightness", display, detail: name.clone(),
+                        brightness: .Some(level.clone()) })
+        rows.push(Row { depth: 0, title: "Contrast Level", kind: "group", display })
+        for value in [100u64, 75, 50, 25] {
+            let item = button_row(1, "$value%", Button { op: CONTRAST, display, value })
+            item.selected = level.percent == value
+            rows.push(move item)
+        }
+    }
+    if inputs is .Some(state) {
+        if !rows.is_empty() { rows.push(separator_row(0)) }
+        rows.push(Row { depth: 0, title: "Input", kind: "header", display })
+        for c in state.choices {
+            let item = button_row(0, c.name.clone(), Button { op: INPUT, display, value: c.code })
+            item.selected = c.code == state.current
+            rows.push(move item)
+        }
+        if !state.listed {
+            rows.push(Row { depth: 0, title: "Some may not exist", detail: "This monitor does not list its inputs." })
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Row { depth: 0, title: "No answer from this monitor", detail: "Check that DDC/CI is on in its own menu." })
+    }
+    move rows
+}
+
+priv fn find_panel(display: u64) -> Option<Panel> needs { DisplayAPI } {
+    for i in 0..platform_count() {
+        let p = platform_panel(i)
+        if p.id == display { return .Some(p) }
+    }
+    .None
+}
+
+priv fn monitor_rows(display: u64) -> Vec<Row> needs { UI, DisplayAPI, LightIO } {
+    let .Some(panel) = find_panel(display) else { return control_rows(display, "", .None, .None) }
+    let name = ""
+    for n in panel_names() { if n.id == display { name = n.name.clone() } }
+    control_rows(display, name, read_method(panel, 4), read_inputs(panel))
+}
+
+priv fn switch_input(b: Button) needs { UI, DisplayAPI, LightIO } {
+    if find_panel(b.display) is .Some(panel) && read_inputs(panel) is .Some(state) {
+        if state.current == b.value { return }
+        match set_input(panel.id, b.value) {
+            .Done | .Silent => { return },
+            .Stayed => {
+                let _ = flash(panel.id, PROBLEM, "Still on ${shown_input(state, state.current)}",
+                              "Check that something is connected to ${shown_input(state, b.value)}.")
+                return
+            },
+            .Refused => (),
+        }
+    }
+    explain(problem_title(INPUT), "The monitor did not accept the change. Reopen the menu and try again.")
+}

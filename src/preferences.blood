@@ -1,0 +1,191 @@
+namespace bloodier
+
+priv const MIRROR: u64 = 1
+priv const SAVE: u64 = 2
+priv const USE: u64 = 3
+priv const CLEAR: u64 = 4
+priv const SHORTCUT: u64 = 5
+priv const SET_MODE: u64 = 6
+priv const POSITION: u64 = 7
+priv const IDENTIFY: u64 = 8
+priv const LIGHT: u64 = 9
+
+@repr(C) @derive(Copy, Eq, std.Json)
+priv struct Button {
+    op: u64,
+    display: u64 = 0,
+    value: u64 = 0,
+}
+
+priv fn button_row(depth: u64, move title: str, action: Button) -> Row {
+    Row { depth, title: move title, kind: "button", display: action.display, button: .Some(action) }
+}
+
+// Use an explicit domain so the CLI and bundle share settings without
+// a helper or a directory scan. A read never creates a preference.
+priv fn setting(key: str) -> str needs { DisplayAPI, UI } {
+    let domain = quartz_key(c"local.bloodierdisplay.app")
+    let .Some(value) = UI.preference(ns(key), domain) else { return "" }
+    defer DisplayAPI.release(value)
+    if !UI.is_kind(value, DisplayAPI.string_class()) || UI.length(value) > 1024 { return "" }
+    quartz_text(value)
+}
+
+priv fn store_setting(key: str, value: str) -> bool needs { DisplayAPI, UI } {
+    let domain = quartz_key(c"local.bloodierdisplay.app")
+    if value.is_empty() { UI.write_pref(ns(key), .None, domain) }
+    else { UI.write_pref(ns(key), .Some(ns(value)), domain) }
+    UI.sync(domain)
+}
+
+priv fn favourite_key(uuid: str, slot: u64) -> str {
+    "favourite.v1.$uuid.$slot"
+}
+
+// Mode IDs can change across reconnects. Compare the complete timing,
+// including backing pixels. Never use a matching ID with a different timing.
+priv fn fingerprint(m: Mode) -> str {
+    "${m.width}:${m.height}:${m.pixel_width}:${m.pixel_height}:${m.millihertz}"
+}
+
+priv fn resolve_saved(modes: Vec<Mode>, key: str) -> Option<Mode> {
+    if key.is_empty() { return .None }
+    let found: Option<Mode> = .None
+    for m in modes {
+        if selectable(m) && fingerprint(m) == key {
+            if found.is_some() { return .None }
+            found = .Some(m)
+        }
+    }
+    let m = found?
+    lookup(modes, m.id)
+}
+
+@derive(std.Json)
+priv struct SavedMode { slot: u64, title: str, occupied: bool, mode: Option<Mode> }
+
+priv fn saved_modes(s: Screen, uuid: str) -> Vec<SavedMode> needs { DisplayAPI, UI } {
+    let result: Vec<SavedMode> = []
+    for slot in 1..=5 {
+        let key = setting(favourite_key(uuid, slot))
+        let mode = resolve_saved(s.modes, key)
+        let title = if mode is .Some(m) { summary(m) }
+                    else if key.is_empty() { "Empty" } else { "Timing unavailable or ambiguous" }
+        result.push(SavedMode { slot, title: move title, occupied: !key.is_empty(), mode })
+    }
+    move result
+}
+
+// Describe a saved timing even while its display does not offer it.
+priv fn saved_summary(key: str) -> str {
+    let fields = key.split(":")
+    if fields.len() != 5 { return "Unreadable timing" }
+    let n: Vec<u64> = []
+    for field in fields {
+        let .Some(value) = number(field) else { return "Unreadable timing" }
+        n.push(value)
+    }
+    if n[0] == 0 || n[1] == 0 { return "Unreadable timing" }
+    summary(Mode { id: 0, width: n[0], height: n[1], pixel_width: n[2], pixel_height: n[3], millihertz: n[4],
+                   usable: false, hidpi: n[2] > n[0] && n[3] > n[1] })
+}
+
+priv fn menu_slots(s: Screen, uuid: str) -> Vec<SavedMode> needs { DisplayAPI, UI } {
+    let result: Vec<SavedMode> = []
+    for slot in 1..=5 { result.push(menu_slot(s.modes, slot, setting(favourite_key(uuid, slot)))) }
+    move result
+}
+
+priv fn menu_slot(modes: Vec<Mode>, slot: u64, key: str) -> SavedMode {
+    let title = if key.is_empty() { "Empty" } else { saved_summary(key) }
+    SavedMode { slot, title: move title, occupied: !key.is_empty(), mode: resolve_saved(modes, key) }
+}
+
+// Recalling comes first. Saving and clearing sit one level away because
+// both take effect at once and overwrite a slot.
+priv fn add_favourites(mut rows: Vec<Row>, d: Display, slots: Option<Vec<SavedMode>>, can_save: bool) {
+    let display = d.id
+    rows.push(Row { depth: 0, title: "Favourites", kind: "group", display })
+    let .Some(saved) = slots else {
+        rows.push(Row { depth: 1, title: "Favourites unavailable",
+                        detail: "macOS reports no unique identity for this display." })
+        return
+    }
+    let used = false
+    for slot in saved {
+        if !slot.occupied { continue }
+        used = true
+        if slot.mode is .Some(m) {
+            let item = button_row(1, "${slot.slot} · ${slot.title}", Button { op: USE, display, value: slot.slot })
+            item.selected = m == d.current
+            rows.push(move item)
+        } else {
+            rows.push(Row { depth: 1, title: "${slot.slot} · ${slot.title}", display,
+                            detail: "This display does not offer it now." })
+        }
+    }
+    if !used { rows.push(Row { depth: 1, title: "No favourites saved" }) }
+    rows.push(separator_row(1))
+    if can_save {
+        rows.push(Row { depth: 1, title: "Save Current Mode", kind: "group", display })
+        for slot in saved {
+            let title = if slot.occupied { "Slot ${slot.slot} · Replace ${slot.title}" }
+                        else { "Slot ${slot.slot} · Empty" }
+            let item = button_row(2, move title, Button { op: SAVE, display, value: slot.slot })
+            item.selected = slot.mode == .Some(d.current)
+            rows.push(move item)
+        }
+    } else { rows.push(Row { depth: 1, title: "Current timing cannot be saved" }) }
+    if !used { return }
+    rows.push(Row { depth: 1, title: "Clear Slot", kind: "group", display })
+    for slot in saved {
+        if !slot.occupied { continue }
+        rows.push(button_row(2, "Slot ${slot.slot} · ${slot.title}", Button { op: CLEAR, display, value: slot.slot }))
+    }
+}
+
+priv service Slots {
+    fn load(key: str) -> str
+    fn write(key: str, value: str) -> bool
+}
+
+priv layer MacSlots: Slots needs { UI, DisplayAPI } {
+    fn load(key: str) -> str { setting(key) }
+    fn write(key: str, value: str) -> bool { store_setting(key, value) }
+}
+
+priv fn favourite(s: Screen, action: Button, dry: bool) -> Outcome needs { DisplayAPI, Driver, Slots } {
+    let display = action.display
+    let slot = action.value
+    if display != s.display.id || slot < 1 || slot > 5 || !platform_valid(display) {
+        return refused("Choose an active, unmirrored display and a slot from 1 to 5.")
+    }
+    let uuid = platform_identity(display)
+    if uuid.is_empty() { return refused("This display has no unique identity.") }
+    if action.op == SAVE && !quartz_matches(display.to_u32(), s.display.current) {
+        return refused("The current timing changed. Reopen the display menu.")
+    }
+    edit_slot(s, uuid, action, dry)
+}
+
+priv fn edit_slot(s: Screen, uuid: str, action: Button, dry: bool) -> Outcome needs { Driver, Slots } {
+    let slot = action.value
+    let key = favourite_key(uuid, slot)
+    if action.op == USE {
+        let .Some(m) = resolve_saved(s.modes, Slots.load(key)) else {
+            return refused("Slot $slot is empty, or its mode is no longer available.")
+        }
+        return switch_mode(s, m.id, dry)
+    }
+    let save = action.op == SAVE
+    if !save && action.op != CLEAR { return refused("Unknown favourite action.") }
+    let current = s.display.current
+    let value = if save { fingerprint(current) } else { "" }
+    if save && resolve_saved(s.modes, value) != .Some(current) {
+        return refused("The current timing changed or is ambiguous.")
+    }
+    let message = if save { "Save ${summary(current)} to slot $slot" } else { "Clear slot $slot" }
+    if dry { return Outcome { code: 0, message: "Preview only: $message" } }
+    if !Slots.write(key, value) { return refused("Could not save this favourite.") }
+    Outcome { code: 0, message: move message }
+}

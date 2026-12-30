@@ -1,0 +1,24 @@
+namespace bloodier
+
+@repr(C)
+@derive(Copy, Eq, std.Json)
+pub struct Mode {
+    id: u64,
+    width: u64,
+    height: u64,
+    pixel_width: u64,
+    pixel_height: u64,
+    millihertz: u64,
+    usable: bool,
+    hidpi: bool,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Panel {
+    id: u64,
+    main: bool,
+    built_in: bool,
+    active: bool,
+    mirrored: bool,
+}

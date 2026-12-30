@@ -1,0 +1,178 @@
+namespace bloodier
+
+// Pre-order traversal. Both the native menu and the headless menu inspector
+// consume these same rows. Sliders and mode choices have separate actions.
+// Titles stay stable. The detail is a subtitle, or a slider's screen name.
+@derive(std.Json)
+priv struct Row {
+    depth: u64,
+    title: str,
+    kind: str = "label",
+    display: u64 = 0,
+    mode: u64 = 0,
+    selected: bool = false,
+    brightness: Option<Brightness> = .None,
+    button: Option<Button> = .None,
+    placement: Option<Placement> = .None,
+    layout: Option<Vec<Tile>> = .None,
+    @std.Json(omit_empty) detail: str = "",
+    @std.Json(omit_empty) names: Vec<Named> = [],
+}
+
+priv fn separator_row(depth: u64) -> Row { Row { depth, title: "", kind: "separator" } }
+
+priv fn choice(d: Display, m: Mode, depth: u64, move title: str) -> Row {
+    Row { depth, title: move title, kind: "mode", display: d.id,
+          mode: m.id, selected: m == d.current }
+}
+
+priv fn add_rates(mut rows: Vec<Row>, d: Display, modes: Vec<Mode>, start: u64, end: u64, depth: u64) {
+    for i in start..end {
+        let m = modes[i]
+        let label = frequency(m.millihertz)
+        if (i > start && modes[i - 1].millihertz == m.millihertz) ||
+           (i + 1 < end && modes[i + 1].millihertz == m.millihertz) {
+            label.push(" · mode ${m.id}")
+        }
+        rows.push(choice(d, m, depth, move label))
+    }
+}
+
+// A menu row says what is unavailable. Its subtitle says why or what to do.
+priv fn blocked_row(d: Display) -> Row {
+    if !d.active {
+        return Row { depth: 0, title: "Display inactive", detail: "Wake or reconnect it to change its settings." }
+    }
+    if d.mirrored {
+        return Row { depth: 0, title: "Resolution unavailable", detail: "Mirrored displays share one mode." }
+    }
+    Row { depth: 0, title: "Mode unavailable", detail: "macOS did not report a mode to restore." }
+}
+
+priv fn add_display(mut rows: Vec<Row>, s: Screen) {
+    let d = s.display.clone()
+    rows.push(Row { depth: 0, title: display_label(d), kind: "header", display: d.id })
+    if d.active && d.current.width != 0 {
+        rows.push(Row { depth: 0, title: summary(d.current), display: d.id })
+    }
+    if d.brightness is .Some(level) {
+        rows.push(Row { depth: 0, title: light_title(level), display: d.id, detail: d.name.clone(),
+                        kind: "brightness", brightness: .Some(level.clone()) })
+        if level.method == "software" && level.percent < 100 {
+            rows.push(button_row(0, "Remove Dimming", Button { op: DIM, display: d.id, value: 100 }))
+        }
+    }
+    if !blocked_reason(d).is_empty() {
+        rows.push(blocked_row(d))
+        return
+    }
+
+    let modes: Vec<Mode> = []
+    let ambiguous = ambiguous_ids(s.modes)
+    for m in s.modes {
+        if selectable(m) && !ambiguous.contains(m.id) { modes.push(m) }
+    }
+    if modes.is_empty() {
+        rows.push(Row { depth: 0, title: "No desktop modes available" })
+        return
+    }
+
+    rows.push(Row { depth: 0, title: "Resolution", kind: "group", display: d.id })
+    let start: u64 = 0
+    let current_start: u64 = 0
+    let current_end: u64 = 0
+    // Modes sort by density first. Label the two runs only if both exist.
+    let mixed = modes[0].hidpi != modes[modes.len() - 1].hidpi
+    while start < modes.len() {
+        let m = modes[start]
+        let end = start + 1
+        while end < modes.len() && same_size(m, modes[end]) { end += 1 }
+        let current = same_size(m, d.current)
+        if current {
+            current_start = start
+            current_end = end
+        }
+        if mixed && (start == 0 || modes[start - 1].hidpi != m.hidpi) {
+            rows.push(Row { depth: 1, title: if m.hidpi { "HiDPI" } else { "Standard" }, kind: "header" })
+        }
+        let label = resolution(m)
+        if m.hidpi && (m.pixel_width != m.width * 2 || m.pixel_height != m.height * 2) {
+            label.push(" · ${m.pixel_width} × ${m.pixel_height} px")
+        }
+        if end == start + 1 {
+            label.push(" · ${frequency(m.millihertz)}")
+            rows.push(choice(d, m, 1, move label))
+        } else {
+            rows.push(Row { depth: 1, title: move label, kind: "group", display: d.id, selected: current })
+            add_rates(mut rows, d, modes, start, end, 2)
+        }
+        start = end
+    }
+
+    if current_end > current_start + 1 {
+        rows.push(Row { depth: 0, title: "Refresh Rate", kind: "group", display: d.id })
+        add_rates(mut rows, d, modes, current_start, current_end, 1)
+    }
+}
+
+priv fn placement_row(depth: u64, move title: str, action: Placement) -> Row {
+    Row { depth, title: move title, display: action.display, placement: .Some(action), kind: "placement" }
+}
+
+priv fn side_name(side: u64) -> str {
+    match side { 1 => "Left of", 2 => "Right of", 3 => "Above", _ => "Below" }
+}
+
+priv fn alignment_name(side: u64, alignment: u64) -> str {
+    if alignment == 1 { return "Centre" }
+    if side == LEFT || side == RIGHT {
+        return if alignment == 0 { "Align Top Edges" } else { "Align Bottom Edges" }
+    }
+    if alignment == 0 { "Align Left Edges" } else { "Align Right Edges" }
+}
+
+priv fn add_positions(mut rows: Vec<Row>, tiles: [Tile], screen: Tile) {
+    named_positions(mut rows, tiles, screen, [])
+}
+
+priv fn named_positions(mut rows: Vec<Row>, tiles: [Tile], screen: Tile, names: [Named]) {
+    if !screen.main {
+        rows.push(placement_row(0, "Make Main Display", Placement { display: screen.id }))
+    }
+    let options: Vec<Row> = []
+    for base in tiles {
+        if base.id == screen.id { continue }
+        for side in 1..=4 {
+            let label = "${side_name(side)} ${screen_ref(names, base.id)}"
+            let choices: Vec<Row> = []
+            let last: Option<Tile> = .None
+            for alignment in 0..3 {
+                let action = Placement { display: screen.id, anchor: base.id, side, alignment }
+                let destination = adjacent(screen, base, side, alignment)
+                if destination == screen || last == .Some(destination) { continue }
+                last = .Some(destination)
+                if !place_in(tiles, action).is_some() { continue }
+                choices.push(placement_row(2, alignment_name(side, alignment), action))
+            }
+            if choices.len() == 1 {
+                let .Some(action) = choices[0].placement else { continue }
+                let caption = if (side <= RIGHT && screen.height == base.height) ||
+                                 (side >= ABOVE && screen.width == base.width) {
+                    label.clone()
+                } else { "$label · ${choices[0].title}" }
+                options.push(placement_row(1, move caption, action))
+            } else if !choices.is_empty() {
+                options.push(Row { depth: 1, title: move label, kind: "group", display: screen.id })
+                for item in move choices { options.push(move item) }
+            }
+        }
+    }
+    if !options.is_empty() {
+        rows.push(Row { depth: 0, title: "Move Display", kind: "group", display: screen.id })
+        for item in move options { rows.push(move item) }
+    }
+}
+
+priv fn menu_rows(software_only: bool) -> Vec<Row> needs { DisplayAPI, LightIO, UI, VirtualAPI } {
+    compose(menu_state(software_only))
+}

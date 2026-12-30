@@ -1,0 +1,601 @@
+namespace bloodier
+
+@repr(transparent) @derive(Copy)
+priv struct QuartzRef { priv raw: u64 = 0 }
+
+// CGRect is a homogeneous aggregate of four CGFloats on 64-bit macOS.
+@repr(C) @derive(Copy, std.Eq)
+priv struct QuartzRect { x: f64, y: f64, width: f64, height: f64 }
+
+priv const QUARTZ_NO_TILE: Tile = Tile {
+    id: 0, x: 0, y: 0, width: 0, height: 0, main: false, active: false, mirrored: false,
+}
+priv const QUARTZ_NO_LINK: MirrorInfo = MirrorInfo {
+    display: 0, source: 0, active: false, mirrored: false, fixed: false,
+}
+priv const QUARTZ_NO_MODE: Mode = Mode {
+    id: 0, width: 0, height: 0, pixel_width: 0, pixel_height: 0,
+    millihertz: 0, usable: false, hidpi: false,
+}
+
+// NSData stores only values. The owning dictionary retains the UUID, name
+// and original mode separately, even if Quartz omits that mode from its list.
+@repr(C)
+priv struct QuartzState {
+    tile: Tile = QUARTZ_NO_TILE,
+    link: MirrorInfo = QUARTZ_NO_LINK,
+    mode: Mode = QUARTZ_NO_MODE,
+    vendor: u32 = 0,
+    model: u32 = 0,
+    serial: u32 = 0,
+    builtin: bool = false,
+    target: u64 = 0,
+    source: u64 = 0,
+}
+
+priv extern service DisplayAPI {
+    fn prevent(kind: QuartzRef, level: u32, reason: QuartzRef, mut token: u32) -> i32 = "IOPMAssertionCreateWithName"
+    fn allow(token: u32) -> i32 = "IOPMAssertionRelease"
+    fn sysctl(name: std.ffi.CStr, mut value: u32, mut size: u64, new_value: u64, new_size: u64) -> i32 = "sysctlbyname"
+    fn online_count(limit: u32, ids: u64, @ptr mut count: [u32]) -> i32 = "CGGetOnlineDisplayList"
+    fn online_ids(limit: u32, @ptr mut ids: [u32], @ptr mut count: [u32]) -> i32 = "CGGetOnlineDisplayList"
+    fn online(d: u32) -> u32 = "CGDisplayIsOnline"
+    fn active(d: u32) -> u32 = "CGDisplayIsActive"
+    fn primary(d: u32) -> u32 = "CGDisplayIsMain"
+    fn builtin(d: u32) -> u32 = "CGDisplayIsBuiltin"
+    fn mirrored(d: u32) -> u32 = "CGDisplayIsInMirrorSet"
+    fn fixed(d: u32) -> u32 = "CGDisplayIsAlwaysInMirrorSet"
+    fn source(d: u32) -> u32 = "CGDisplayMirrorsDisplay"
+    fn bounds(d: u32) -> QuartzRect = "CGDisplayBounds"
+    fn vendor(d: u32) -> u32 = "CGDisplayVendorNumber"
+    fn model(d: u32) -> u32 = "CGDisplayModelNumber"
+    fn serial(d: u32) -> u32 = "CGDisplaySerialNumber"
+    fn uuid(d: u32) -> Option<QuartzRef> = "CGDisplayCreateUUIDFromDisplayID"
+    fn uuid_string(allocator: u64, uuid: QuartzRef) -> Option<QuartzRef> = "CFUUIDCreateString"
+    fn equal(a: QuartzRef, b: QuartzRef) -> bool = "CFEqual"
+    fn release(value: QuartzRef) = "CFRelease"
+
+    fn current(d: u32) -> Option<QuartzRef> = "CGDisplayCopyDisplayMode"
+    fn catalogue(d: u32, options: QuartzRef) -> Option<QuartzRef> = "CGDisplayCopyAllDisplayModes"
+    fn extra_count(d: u32, mut count: i32) -> i32 = "CGSGetNumberOfDisplayModes"
+    fn extra_description(d: u32, index: i32, @ptr mut record: [u32], length: u64) -> i32 = "CGSGetDisplayModeDescriptionOfLength"
+    fn extra_mode(plan: u64, display: u32, mode: i32) -> i32 = "CGSConfigureDisplayMode"
+    fn mode_id(mode: QuartzRef) -> i32 = "CGDisplayModeGetIODisplayModeID"
+    fn width(mode: QuartzRef) -> u64 = "CGDisplayModeGetWidth"
+    fn height(mode: QuartzRef) -> u64 = "CGDisplayModeGetHeight"
+    fn pixels(mode: QuartzRef) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn lines(mode: QuartzRef) -> u64 = "CGDisplayModeGetPixelHeight"
+    fn refresh(mode: QuartzRef) -> f64 = "CGDisplayModeGetRefreshRate"
+    fn usable(mode: QuartzRef) -> bool = "CGDisplayModeIsUsableForDesktopGUI"
+
+    fn begin(@ptr mut plan: [u64]) -> i32 = "CGBeginDisplayConfiguration"
+    fn set_mode(plan: u64, d: u32, mode: QuartzRef, options: u64) -> i32 = "CGConfigureDisplayWithDisplayMode"
+    fn origin(plan: u64, d: u32, x: i32, y: i32) -> i32 = "CGConfigureDisplayOrigin"
+    fn mirror(plan: u64, d: u32, source: u32) -> i32 = "CGConfigureDisplayMirrorOfDisplay"
+    fn cancel(plan: u64) -> i32 = "CGCancelDisplayConfiguration"
+    fn complete(plan: u64, scope: u32) -> i32 = "CGCompleteDisplayConfiguration"
+
+    @objc_class("NSAutoreleasePool") fn pool_class() -> QuartzRef
+    @objc("new") fn new_pool(cls: QuartzRef) -> QuartzRef
+    @objc("drain") fn drain(pool: QuartzRef)
+    @objc_class("NSThread") fn thread_class() -> QuartzRef
+    @objc("currentThread") fn thread(cls: QuartzRef) -> QuartzRef
+    @objc("threadDictionary") fn local(thread: QuartzRef) -> QuartzRef
+    @objc_class("NSString") fn string_class() -> QuartzRef
+    @objc("stringWithUTF8String:") fn string(cls: QuartzRef, text: std.ffi.CStr) -> QuartzRef
+    @objc("UTF8String") fn utf8(text: QuartzRef) -> Option<std.ffi.CStr>
+    @objc_class("NSMutableArray") fn array_class() -> QuartzRef
+    @objc("array") fn array(cls: QuartzRef) -> QuartzRef
+    @objc("addObject:") fn append(array: QuartzRef, value: QuartzRef)
+    @objc("count") fn count(array: QuartzRef) -> u64
+    @objc("objectAtIndex:") fn at(array: QuartzRef, index: u64) -> QuartzRef
+    @objc_class("NSMutableDictionary") fn dict_class() -> QuartzRef
+    @objc("dictionary") fn dict(cls: QuartzRef) -> QuartzRef
+    @objc("setObject:forKey:") fn set(dict: QuartzRef, value: QuartzRef, key: QuartzRef)
+    @objc("objectForKey:") fn get(dict: QuartzRef, key: QuartzRef) -> Option<QuartzRef>
+    @objc("removeObjectForKey:") fn remove(dict: QuartzRef, key: QuartzRef)
+    @objc_class("NSData") fn data_class() -> QuartzRef
+    @objc("dataWithBytes:length:") fn data(cls: QuartzRef, state: QuartzState, size: u64) -> QuartzRef
+    @objc("getBytes:length:") fn read(data: QuartzRef, mut state: QuartzState, size: u64)
+    @objc_class("NSNumber") fn number_class() -> QuartzRef
+    @objc("numberWithBool:") fn boolean(cls: QuartzRef, value: bool) -> QuartzRef
+    @objc("unsignedIntValue") fn uint(value: QuartzRef) -> u32
+    @objc_class("NSScreen") fn screen_class() -> QuartzRef
+    @objc("screens") fn screens(cls: QuartzRef) -> QuartzRef
+    @objc("deviceDescription") fn device(screen: QuartzRef) -> QuartzRef
+    @objc("localizedName") fn name(screen: QuartzRef) -> Option<QuartzRef>
+}
+
+priv fn quartz_key(key: std.ffi.CStr) -> QuartzRef needs { DisplayAPI } {
+    DisplayAPI.string(DisplayAPI.string_class(), key)
+}
+
+priv fn quartz_get(dict: QuartzRef, key: std.ffi.CStr) -> QuartzRef needs { DisplayAPI } {
+    if dict.raw == 0 { return QuartzRef {} }
+    DisplayAPI.get(dict, quartz_key(key)) ?? QuartzRef {}
+}
+
+priv fn quartz_count(array: QuartzRef) -> u64 needs { DisplayAPI } {
+    if array.raw == 0 { return 0 }
+    DisplayAPI.count(array)
+}
+
+priv fn quartz_text(value: QuartzRef) -> str needs { DisplayAPI } {
+    if value.raw == 0 { return "" }
+    let .Some(s) = DisplayAPI.utf8(value) else { return "" }
+    s.to_str() ?? ""
+}
+
+priv fn quartz_store(entry: QuartzRef, key: std.ffi.CStr, state: QuartzState) needs { DisplayAPI } {
+    let data = DisplayAPI.data(DisplayAPI.data_class(), state, std.mem.size_of<QuartzState>())
+    DisplayAPI.set(entry, data, quartz_key(key))
+}
+
+priv fn quartz_read(entry: QuartzRef, key: std.ffi.CStr) -> QuartzState needs { DisplayAPI } {
+    let state = QuartzState {}
+    let data = quartz_get(entry, key)
+    if data.raw != 0 { DisplayAPI.read(data, mut state, std.mem.size_of<QuartzState>()) }
+    state
+}
+
+priv fn quartz_local() -> QuartzRef needs { DisplayAPI } {
+    DisplayAPI.local(DisplayAPI.thread(DisplayAPI.thread_class()))
+}
+
+priv fn quartz_scan() -> QuartzRef needs { DisplayAPI } {
+    quartz_get(quartz_local(), c"BDQuartz")
+}
+
+priv fn quartz_entry(index: u64) -> QuartzRef needs { DisplayAPI } {
+    let scan = quartz_scan()
+    if index >= quartz_count(scan) { return QuartzRef {} }
+    DisplayAPI.at(scan, index)
+}
+
+priv fn quartz_find(scan: QuartzRef, display: u64) -> QuartzRef needs { DisplayAPI } {
+    for i in 0..quartz_count(scan) {
+        let entry = DisplayAPI.at(scan, i)
+        if quartz_read(entry, c"scan").tile.id == display { return entry }
+    }
+    QuartzRef {}
+}
+
+priv fn quartz_describe(ref: QuartzRef) -> Mode needs { DisplayAPI } {
+    if ref.raw == 0 { return QUARTZ_NO_MODE }
+    let width = DisplayAPI.width(ref)
+    let height = DisplayAPI.height(ref)
+    let pixels = DisplayAPI.pixels(ref)
+    let lines = DisplayAPI.lines(ref)
+    let hz = DisplayAPI.refresh(ref)
+    Mode {
+        id: DisplayAPI.mode_id(ref).to_u32().to_u64(), width, height,
+        pixel_width: pixels, pixel_height: lines,
+        millihertz: if hz > 0.0 && hz < 100000.0 { (hz * 1000.0).round().to_u64() } else { 0 },
+        usable: DisplayAPI.usable(ref), hidpi: pixels > width && lines > height,
+    }
+}
+
+priv fn quartz_tile(d: u32) -> Tile needs { DisplayAPI } {
+    let r = DisplayAPI.bounds(d)
+    Tile {
+        id: d.to_u64(), x: r.x.round().to_i64(), y: r.y.round().to_i64(),
+        width: r.width.round().to_i64(), height: r.height.round().to_i64(),
+        main: DisplayAPI.primary(d) != 0, active: DisplayAPI.active(d) != 0,
+        mirrored: DisplayAPI.mirrored(d) != 0,
+    }
+}
+
+priv fn quartz_link(t: Tile) -> MirrorInfo needs { DisplayAPI } {
+    MirrorInfo {
+        display: t.id, source: DisplayAPI.source(t.id.to_u32()).to_u64(),
+        active: t.active, mirrored: t.mirrored, fixed: DisplayAPI.fixed(t.id.to_u32()) != 0,
+    }
+}
+
+priv fn quartz_capture(entry: QuartzRef, d: u32, target: u64, source: u64) needs { DisplayAPI } {
+    let tile = quartz_tile(d)
+    let mode = DisplayAPI.current(d) ?? QuartzRef {}
+    let state = QuartzState {
+        tile, link: quartz_link(tile), mode: quartz_describe(mode),
+        vendor: DisplayAPI.vendor(d), model: DisplayAPI.model(d), serial: DisplayAPI.serial(d),
+        builtin: DisplayAPI.builtin(d) != 0, target, source,
+    }
+    if mode.raw != 0 {
+        if target == 0 { DisplayAPI.set(entry, mode, quartz_key(c"mode")) }
+        DisplayAPI.release(mode)
+    }
+    if target == 0 { quartz_store(entry, c"scan", state) }
+    else { quartz_store(entry, c"preview", state) }
+}
+
+priv fn quartz_online() -> i64 needs { DisplayAPI } {
+    let count: [u32; 1] = [0]
+    if DisplayAPI.online_count(0, 0, mut count[..]) != 0 { return -1 }
+    count[0].to_i64()
+}
+
+priv fn platform_scan() -> i64 needs { DisplayAPI } {
+    let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+    defer DisplayAPI.drain(pool)
+    let local = quartz_local()
+    let key = quartz_key(c"BDQuartz")
+    DisplayAPI.remove(local, key)
+    let n = quartz_online()
+    if n <= 0 { return n }
+    let ids = Vec.filled<u32>(n.to_u64(), 0)
+    let count: [u32; 1] = [0]
+    if DisplayAPI.online_ids(n.to_u32(), mut ids[..], mut count[..]) != 0 ||
+       count[0].to_i64() != n { return -1 }
+
+    let scan = DisplayAPI.array(DisplayAPI.array_class())
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    let number = quartz_key(c"NSScreenNumber")
+    for d in ids {
+        if d == 0 || DisplayAPI.online(d) == 0 { return -1 }
+        let entry = DisplayAPI.dict(DisplayAPI.dict_class())
+        let uuid = DisplayAPI.uuid(d) ?? QuartzRef {}
+        if uuid.raw != 0 {
+            DisplayAPI.set(entry, uuid, quartz_key(c"uuid"))
+            DisplayAPI.release(uuid)
+        }
+        quartz_capture(entry, d, 0, 0)
+        for i in 0..DisplayAPI.count(screens) {
+            let screen = DisplayAPI.at(screens, i)
+            let .Some(value) = DisplayAPI.get(DisplayAPI.device(screen), number) else { continue }
+            if DisplayAPI.uint(value) != d { continue }
+            let name = DisplayAPI.name(screen) ?? QuartzRef {}
+            if name.raw != 0 { DisplayAPI.set(entry, name, quartz_key(c"name")) }
+            break
+        }
+        DisplayAPI.append(scan, entry)
+    }
+    if quartz_online() != n { return -1 }
+    DisplayAPI.set(local, scan, key)
+    n
+}
+
+priv fn platform_count() -> u64 needs { DisplayAPI } {
+    quartz_count(quartz_scan())
+}
+
+priv fn platform_tile(index: u64) -> Tile needs { DisplayAPI } {
+    quartz_read(quartz_entry(index), c"scan").tile
+}
+
+priv fn platform_mirror_info(index: u64) -> MirrorInfo needs { DisplayAPI } {
+    let state = quartz_read(quartz_entry(index), c"scan")
+    let info = state.link
+    info.unviewed = virtual_product(state.vendor, state.model, state.serial)
+    info
+}
+
+priv fn quartz_hardware(entry: QuartzRef, state: QuartzState) -> bool needs { DisplayAPI } {
+    let d = state.tile.id.to_u32()
+    if d == 0 || DisplayAPI.online(d) == 0 || DisplayAPI.vendor(d) != state.vendor ||
+       DisplayAPI.model(d) != state.model || DisplayAPI.serial(d) != state.serial { return false }
+    let previous = quartz_get(entry, c"uuid")
+    let current = DisplayAPI.uuid(d) ?? QuartzRef {}
+    if current.raw == 0 { return previous.raw == 0 }
+    defer DisplayAPI.release(current)
+    previous.raw != 0 && DisplayAPI.equal(previous, current)
+}
+
+priv fn platform_valid(display: u64) -> bool needs { DisplayAPI } {
+    let entry = quartz_find(quartz_scan(), display)
+    if entry.raw == 0 { return false }
+    let state = quartz_read(entry, c"scan")
+    let d = display.to_u32()
+    state.tile.active && !state.tile.mirrored && quartz_hardware(entry, state) &&
+        DisplayAPI.active(d) != 0 && DisplayAPI.mirrored(d) == 0
+}
+
+priv fn platform_identity(display: u64) -> str needs { DisplayAPI } {
+    let scan = quartz_scan()
+    let entry = quartz_find(scan, display)
+    if entry.raw == 0 { return "" }
+    let uuid = quartz_get(entry, c"uuid")
+    let n = DisplayAPI.count(scan)
+    if uuid.raw == 0 || quartz_online() != n.to_i64() { return "" }
+    // A second panel may have appeared since the menu opened. Never use a
+    // transient display ID or a shared UUID as the key for a favourite.
+    for i in 0..n {
+        let other = DisplayAPI.at(scan, i)
+        if !quartz_hardware(other, quartz_read(other, c"scan")) { return "" }
+        let id = quartz_get(other, c"uuid")
+        if entry.raw != other.raw && id.raw != 0 && DisplayAPI.equal(uuid, id) { return "" }
+    }
+    let value = DisplayAPI.uuid_string(0, uuid) ?? QuartzRef {}
+    if value.raw == 0 { return "" }
+    defer DisplayAPI.release(value)
+    quartz_text(value)
+}
+
+// Keep at most one catalogue, only while a caller is enumerating it.
+// A scan, layout read, UUID check or current-mode read never requests it.
+priv fn quartz_modes(entry: QuartzRef) -> QuartzRef needs { DisplayAPI } {
+    let key = quartz_key(c"modes")
+    let existing = DisplayAPI.get(entry, key) ?? QuartzRef {}
+    if existing.raw != 0 { return existing }
+    let state = quartz_read(entry, c"scan")
+    if !quartz_hardware(entry, state) { return QuartzRef {} }
+    let scan = quartz_scan()
+    for i in 0..DisplayAPI.count(scan) { DisplayAPI.remove(DisplayAPI.at(scan, i), key) }
+    let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+    defer DisplayAPI.drain(pool)
+    let options = DisplayAPI.dict(DisplayAPI.dict_class())
+    // The string value of kCGDisplayShowDuplicateLowResolutionModes.
+    let yes = DisplayAPI.boolean(DisplayAPI.number_class(), true)
+    DisplayAPI.set(options, yes, quartz_key(c"kCGDisplayResolution"))
+    let modes = DisplayAPI.catalogue(state.tile.id.to_u32(), options) ?? QuartzRef {}
+    if modes.raw != 0 {
+        DisplayAPI.set(entry, modes, key)
+        DisplayAPI.release(modes)
+    }
+    modes
+}
+
+priv fn platform_panel(index: u64) -> Panel needs { DisplayAPI } {
+    let state = quartz_read(quartz_entry(index), c"scan")
+    let t = state.tile
+    Panel {
+        id: t.id, main: t.main, built_in: state.builtin,
+        active: t.active, mirrored: t.mirrored,
+    }
+}
+
+priv fn quartz_same_mode(a: Mode, b: Mode) -> bool {
+    a.id == b.id && a.width == b.width && a.height == b.height &&
+        a.pixel_width == b.pixel_width && a.pixel_height == b.pixel_height &&
+        a.millihertz == b.millihertz
+}
+
+priv fn quartz_matches(d: u32, expected: Mode) -> bool needs { DisplayAPI } {
+    let mode = DisplayAPI.current(d) ?? QuartzRef {}
+    if mode.raw == 0 { return false }
+    defer DisplayAPI.release(mode)
+    quartz_same_mode(quartz_describe(mode), expected)
+}
+
+priv fn quartz_desired(entry: QuartzRef, target: Mode) -> QuartzRef needs { DisplayAPI } {
+    let original = quartz_get(entry, c"mode")
+    if original.raw != 0 && quartz_same_mode(quartz_describe(original), target) { return original }
+    let modes = quartz_modes(entry)
+    for i in 0..quartz_count(modes) {
+        let ref = DisplayAPI.at(modes, i)
+        if DisplayAPI.mode_id(ref).to_u32().to_u64() == target.id && DisplayAPI.usable(ref) &&
+           quartz_same_mode(quartz_describe(ref), target) { return ref }
+    }
+    QuartzRef {}
+}
+
+// CGCompleteDisplayConfiguration consumes the plan even on failure. Only
+// Keep may use kCGConfigureForSession (1). All other changes are app-only.
+priv fn quartz_finish(plan: u64, error: i32, session: bool) -> i32 needs { DisplayAPI } {
+    if error != 0 {
+        let _ = DisplayAPI.cancel(plan)
+        return error
+    }
+    DisplayAPI.complete(plan, if session { 1 } else { 0 })
+}
+
+priv fn platform_change(id: u64, expected: Mode, target: Mode, session: bool) -> ModeWrite needs { DisplayAPI } {
+    let entry = quartz_find(quartz_scan(), id)
+    if entry.raw == 0 || (session && !quartz_same_mode(expected, target)) { return ModeWrite { code: -1 } }
+    let key = quartz_key(c"modes")
+    defer DisplayAPI.remove(entry, key)
+    // Promote the exact preview mode without enumerating the catalogue again.
+    let candidate = if session { QuartzRef {} } else { quartz_desired(entry, target) }
+    if !platform_valid(id) { return ModeWrite { code: -1 } }
+    let d = id.to_u32()
+    let .Some(current) = DisplayAPI.current(d) else { return ModeWrite { code: -1 } }
+    defer DisplayAPI.release(current)
+    let desired = if session { current } else { candidate }
+    if !quartz_same_mode(quartz_describe(current), expected) { return ModeWrite { code: -1 } }
+    if desired.raw == 0 && (session || !extra_matches(d, target)) { return ModeWrite { code: -1 } }
+    let plan: [u64; 1] = [0]
+    let error = DisplayAPI.begin(mut plan[..])
+    if error != 0 { return ModeWrite { code: error } }
+    let write = if desired.raw == 0 { DisplayAPI.extra_mode(plan[0], d, target.id.to_i32()) }
+                else { DisplayAPI.set_mode(plan[0], d, desired, 0) }
+    let result = quartz_finish(plan[0], write, session)
+    if result != 0 { return ModeWrite { code: result } }
+    if !platform_valid(id) { return ModeWrite { code: -2 } }
+    let .Some(readback) = DisplayAPI.current(d) else { return ModeWrite { code: -2 } }
+    defer DisplayAPI.release(readback)
+    let actual = quartz_describe(readback)
+    if !quartz_same_mode(actual, target) || (desired.raw == 0 && !actual.usable) {
+        return ModeWrite { code: -2, substitute: .Some(actual) }
+    }
+    ModeWrite { code: 0 }
+}
+
+priv fn quartz_layout_matches(scan: QuartzRef, expected: [Tile]) -> bool needs { DisplayAPI } {
+    if expected.is_empty() || quartz_count(scan) != expected.len() ||
+       quartz_online() != expected.len().to_i64() { return false }
+    for i in 0..expected.len() {
+        let t = expected[i]
+        let entry = DisplayAPI.at(scan, i)
+        let state = quartz_read(entry, c"scan")
+        let d = t.id.to_u32()
+        if t.id != state.tile.id || !t.active || t.mirrored || !state.tile.active || state.tile.mirrored ||
+           t.width != state.tile.width || t.height != state.tile.height || !quartz_hardware(entry, state) ||
+           t != quartz_tile(d) { return false }
+        if state.mode != QUARTZ_NO_MODE && !quartz_matches(d, state.mode) { return false }
+    }
+    true
+}
+
+priv fn quartz_origins(plan: u64, tiles: [Tile]) -> i32 needs { DisplayAPI } {
+    // All coordinates are relative to the primary. Setting the origin of
+    // a mirror destination would silently break its link.
+    for pass in 0..2 {
+        for t in tiles {
+            if !t.active || t.mirrored || t.main != (pass == 0) { continue }
+            if t.x < -2147483648 || t.x > 2147483647 || t.y < -2147483648 || t.y > 2147483647 {
+                return -1
+            }
+            let error = DisplayAPI.origin(plan, t.id.to_u32(), t.x.to_i32(), t.y.to_i32())
+            if error != 0 { return error }
+        }
+    }
+    0
+}
+
+priv fn quartz_submit(tiles: [Tile], session: bool) -> i32 needs { DisplayAPI } {
+    let plan: [u64; 1] = [0]
+    let error = DisplayAPI.begin(mut plan[..])
+    if error != 0 { return error }
+    quartz_finish(plan[0], quartz_origins(plan[0], tiles), session)
+}
+
+priv fn platform_arrange(expected: [Tile], target: [Tile], session: bool) -> i32 needs { DisplayAPI } {
+    let scan = quartz_scan()
+    if expected.len() != target.len() || !quartz_layout_matches(scan, expected) ||
+       !valid_layout(target) { return -1 }
+    let initial = !session
+    for i in 0..target.len() {
+        let t = target[i]
+        let old = expected[i]
+        if t.id != old.id || t.width != old.width || t.height != old.height ||
+           (session && t != old) { return -1 }
+        if old != quartz_read(DisplayAPI.at(scan, i), c"scan").tile { initial = false }
+    }
+    let result = quartz_submit(target, session)
+    if result != 0 { return result }
+    if quartz_layout_matches(scan, target) { return 0 }
+
+    // Quartz sometimes closes gaps by moving a different panel. Undo only
+    // an adjusted preview, never a failed undo or a changed set of panels.
+    if !initial { return -2 }
+    let actual = Vec.with_capacity<Tile>(target.len())
+    for t in target {
+        let live = quartz_tile(t.id.to_u32())
+        if live.width != t.width || live.height != t.height { return -2 }
+        actual.push(live)
+    }
+    if quartz_layout_matches(scan, actual) && quartz_submit(expected, false) == 0 &&
+       quartz_layout_matches(scan, expected) { return -3 }
+    -2
+}
+
+priv fn quartz_mirror_matches(scan: QuartzRef, target: u64, source: u64) -> bool needs { DisplayAPI } {
+    let n = DisplayAPI.count(scan)
+    if n == 0 || quartz_online() != n.to_i64() { return false }
+    for i in 0..n {
+        let entry = DisplayAPI.at(scan, i)
+        let original = quartz_read(entry, c"scan")
+        if !quartz_hardware(entry, original) { return false }
+        let expected = if target == 0 { original } else { quartz_read(entry, c"preview") }
+        if expected.target != target || expected.source != source { return false }
+        let d = original.tile.id.to_u32()
+        let live = quartz_tile(d)
+        if live != expected.tile || quartz_link(live) != expected.link { return false }
+        if live.active && expected.mode != QUARTZ_NO_MODE && !quartz_matches(d, expected.mode) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quartz_restore(plan: u64, scan: QuartzRef) -> i32 needs { DisplayAPI } {
+    let tiles = Vec.with_capacity<Tile>(DisplayAPI.count(scan))
+    for i in 0..DisplayAPI.count(scan) {
+        let entry = DisplayAPI.at(scan, i)
+        let original = quartz_read(entry, c"scan")
+        let t = original.tile
+        tiles.push(t)
+        if !t.active || original.link.source != 0 { continue }
+        let mode = quartz_get(entry, c"mode")
+        if mode.raw == 0 || quartz_matches(t.id.to_u32(), original.mode) { continue }
+        let error = DisplayAPI.set_mode(plan, t.id.to_u32(), mode, 0)
+        if error != 0 { return error }
+    }
+    quartz_origins(plan, tiles)
+}
+
+priv fn quartz_link_applied(scan: QuartzRef, target: u64, source: u64) -> bool needs { DisplayAPI } {
+    for i in 0..DisplayAPI.count(scan) {
+        let entry = DisplayAPI.at(scan, i)
+        let before = quartz_read(entry, c"scan").link
+        let after = quartz_read(entry, c"preview").link
+        if before.display == target {
+            if after.source != source { return false }
+            if source == 0 && (!after.active || after.mirrored) { return false }
+            if source != 0 && !after.mirrored { return false }
+        } else if before.source != after.source { return false }
+        if before.display == source && (!after.active || !after.mirrored) { return false }
+    }
+    true
+}
+
+// WindowServer can abort in VirtualDisplay::clone_update in a guest.
+// Only offer transactions on a confirmed physical Mac. Even undoing an
+// unmirror can create a clone, so cover all phases in both directions.
+priv fn quartz_machine() -> i32 needs { DisplayAPI } {
+    let value = 1u32
+    let size = 4u64
+    let result = DisplayAPI.sysctl(c"kern.hv_vmm_present", mut value, mut size, 0, 0)
+    if result != 0 || size != 4 || value > 1 { return -1 }
+    value.to_i32()
+}
+
+priv fn quartz_mirroring_allowed() -> bool needs { DisplayAPI } {
+    quartz_machine() == 0
+}
+
+// Phase 0 captures what Quartz actually did, including mode and origin
+// adjustments. Keep (1) and Cancel (2) must refer to that exact preview.
+priv fn platform_mirror(target: u64, source: u64, phase: u64) -> i32 needs { DisplayAPI } {
+    if phase > 2 || target == 0 || target == source || !quartz_mirroring_allowed() { return -1 }
+    let scan = quartz_scan()
+    let entry = quartz_find(scan, target)
+    if entry.raw == 0 { return -1 }
+    let dest = quartz_read(entry, c"scan")
+    if dest.link.fixed || virtual_product(dest.vendor, dest.model, dest.serial) { return -1 }
+    // Unmirroring can restore the old clone on Revert. Guard both endpoints
+    // on every phase, including transactions initiated outside the menu.
+    let peer = if source == 0 { dest.link.source } else { source }
+    let other = quartz_find(scan, peer)
+    if peer == 0 || other.raw == 0 { return -1 }
+    let master = quartz_read(other, c"scan")
+    if virtual_product(master.vendor, master.model, master.serial) { return -1 }
+    // Hardware mirror destinations can be online but not drawable.
+    if source != 0 {
+        if !master.tile.active || master.link.source != 0 || !dest.tile.active ||
+           dest.tile.mirrored || dest.link.source != 0 || dest.mode == QUARTZ_NO_MODE { return -1 }
+    }
+    if phase == 0 {
+        if !quartz_mirror_matches(scan, 0, 0) { return -1 }
+    } else {
+        if !quartz_mirror_matches(scan, target, source) { return -1 }
+        if phase == 1 && !quartz_link_applied(scan, target, source) { return -1 }
+    }
+
+    let desired = if phase == 2 { dest.link.source } else { source }
+    let plan: [u64; 1] = [0]
+    let error = DisplayAPI.begin(mut plan[..])
+    if error != 0 { return error }
+    error = DisplayAPI.mirror(plan[0], target.to_u32(), desired.to_u32())
+    if phase == 2 && error == 0 { error = quartz_restore(plan[0], scan) }
+    let result = quartz_finish(plan[0], error, phase == 1)
+    if result != 0 { return result }
+
+    if phase == 0 {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        for i in 0..DisplayAPI.count(scan) {
+            let item = DisplayAPI.at(scan, i)
+            let id = quartz_read(item, c"scan").tile.id
+            quartz_capture(item, id.to_u32(), target, source)
+        }
+    }
+    if phase == 2 {
+        if !quartz_mirror_matches(scan, 0, 0) { return -2 }
+    } else if !quartz_mirror_matches(scan, target, source) ||
+              !quartz_link_applied(scan, target, source) { return -2 }
+    if phase != 0 {
+        let key = quartz_key(c"preview")
+        for i in 0..DisplayAPI.count(scan) { DisplayAPI.remove(DisplayAPI.at(scan, i), key) }
+    }
+    0
+}

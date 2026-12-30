@@ -1,0 +1,459 @@
+namespace bloodier
+
+// Every state below is a value. No test reads or changes an attached screen,
+// a preference or a registered key.
+
+priv fn panel_fixture(t: Tile, link: MirrorInfo, name: str) -> PanelState {
+    let s = fixture()
+    s.display.id = t.id
+    s.display.name = "$name · #${t.id}"
+    s.display.main = t.main
+    s.display.active = t.active
+    s.display.mirrored = t.mirrored
+    if t.active && !t.mirrored { s.display.brightness = .Some(Brightness { method: "native", percent: 50 }) }
+    else { s.modes.clear() }
+    let slots = [menu_slot(s.modes, i, "") for i in 1..=5]
+    PanelState {
+        screen: move s, link, slots: .Some(move slots), can_save: true,
+        dimmer: if t.active && !t.mirrored { .Some(Brightness { method: "software", percent: 100, minimum: 10 }) }
+                else { .None },
+    }
+}
+
+priv fn state_fixture(tiles: [Tile]) -> MenuState {
+    let labels = ["Studio Display", "LG HDR 4K", "Side"]
+    let state = MenuState { count: tiles.len().to_i64(), keys: [KeyState { id } for id in 1..=KEY_COUNT] }
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        let link = MirrorInfo { display: t.id, source: 0, active: t.active, mirrored: t.mirrored, fixed: false }
+        state.tiles.push(t)
+        state.links.push(link)
+        state.names.push(Named { id: t.id, name: labels[i].clone() })
+        state.panels.push(panel_fixture(t, link, labels[i]))
+    }
+    move state
+}
+
+priv fn trio() -> Vec<Tile> {
+    let v = pair()
+    v.push(Tile { id: 3, x: 3360, ..v[1] })
+    move v
+}
+
+priv fn has(rows: Vec<Row>, title: str) -> bool {
+    for row in rows { if row.title == title { return true } }
+    false
+}
+
+priv fn roots(rows: Vec<Row>) -> u64 {
+    let n = 0u64
+    for row in rows { if row.depth == 0 { n += 1 } }
+    n
+}
+
+// Build real NSMenu items offscreen. A missing level or view loses a row.
+priv fn assert_builds(rows: Vec<Row>) needs { UI, DisplayAPI } {
+    let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+    defer DisplayAPI.drain(pool)
+    let menu = new_menu(ns("Fixture"))
+    let owner = controller()
+    assert owner.raw != 0
+    build_menu(menu, owner, rows)
+    assert count_items(menu) == rows.len()
+    assert UI.size(menu).to_u64() == roots(rows)
+    UI.clear(menu)
+}
+
+test "one display keeps every control and no multi-screen rows" {
+    let v = [Tile { id: 1, x: 0, y: 0, width: 1440, height: 900, main: true, active: true, mirrored: false }]
+    let rows = compose(state_fixture(v))
+    for title in ["Brightness", "Resolution", "Refresh Rate", "Favourites", "Display Options", "Brightness Level",
+                  "Software Dimming", "Keyboard Shortcuts", "App Options", "Quit BloodierDisplay"] { assert has(rows, title) }
+    for title in ["Arrange Displays", "Identify Displays", "Identify This Display", "Make Main Display",
+                  "Move Display", "Mirror Display", "Arrangement unavailable"] { assert !has(rows, title) }
+    // Name, mode, slider and four menus, then a line, shortcuts, options and Quit.
+    assert roots(rows) == 11
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "three displays fold rare actions into each display's options" {
+    let v = trio()
+    let rows = compose(state_fixture(v))
+    // Map, identify, three blocks of seven, four lines, shortcuts, options and Quit.
+    assert roots(rows) == 30
+    assert rows[0].kind == "canvas" && rows[1].title == "Identify Displays"
+    let owner = 0u64
+    let moves = 0u64
+    let mirrors = 0u64
+    for row in rows {
+        assert row.depth < 4
+        if row.kind == "header" && row.depth == 0 { owner = row.display }
+        if row.kind == "group" && row.depth == 0 && row.title != "Keyboard Shortcuts" && row.title != "App Options" {
+            assert row.display == owner
+        }
+        if row.placement is .Some(p) {
+            moves += 1
+            assert p.display == owner && row.depth > 0 && place_in(v, p).is_some()
+        }
+        if row.button is .Some(b) {
+            if b.op == MIRROR { mirrors += 1; assert b.value == owner && row.depth == 2 }
+            else if b.op != SHORTCUT && b.op != LOGIN && b.op != RESET { assert b.display == owner }
+        }
+    }
+    assert moves > 0 && mirrors == 6
+    assert has(rows, "Left of Studio Display #1") && has(rows, "Show on LG HDR 4K #2")
+    assert !has(rows, "Left of Display #1") && !has(rows, "Show on Display #2")
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "a mirror explains what is missing and puts Stop Mirroring first" {
+    let v = pair()
+    v[0].mirrored = true
+    v[1].mirrored = true
+    v[1].active = false
+    let state = state_fixture(v)
+    state.links[1].source = 1
+    state.panels[1].link.source = 1
+    let rows = compose(state)
+    let stops = [row.title.clone() for row in rows if row.depth == 0 && row.button is .Some(_)]
+    assert stops.len() == 2 && stops[0] == "Stop Mirroring on LG HDR 4K #2" && stops[1] == "Stop Mirroring"
+    assert has(rows, "Showing Studio Display #1") && has(rows, "Arrangement unavailable")
+    assert !has(rows, "Identify Displays") && !has(rows, "Display Options") && !has(rows, "Favourites")
+    for row in rows { assert row.kind != "mode" && row.kind != "canvas" && row.kind != "brightness" }
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+
+    // A guest or a fixed connection gets a reason, never a control.
+    for case in 0..2 {
+        for i in 0..2 {
+            state.links[i].restricted = case == 0
+            state.links[i].fixed = case == 1
+            state.panels[i].link = state.links[i]
+        }
+        let locked = compose(state)
+        assert has(locked, if case == 0 { "Mirroring controls are off in a virtual machine" }
+                           else { "macOS requires this mirror connection" })
+        for row in locked { if row.button is .Some(b) { assert b.op == SHORTCUT || b.op == LOGIN || b.op == RESET } }
+        provide { UI, DisplayAPI } { assert_builds(locked) }
+    }
+}
+
+test "an inactive screen does not hide controls for the others" {
+    let v = trio()
+    v[2].active = false
+    let rows = compose(state_fixture(v))
+    assert has(rows, "Arrangement unavailable") && has(rows, "Identify Displays") && has(rows, "Display inactive")
+    assert !has(rows, "Move Display") && !has(rows, "Make Main Display")
+    let modes = 0u64
+    for row in rows {
+        if row.kind == "mode" { modes += 1; assert row.display != 3 }
+        if row_action(row).button.op != 0 { assert row.display != 3 }
+    }
+    assert modes == 10
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "a failed read, no displays and an open dialog leave a usable menu" {
+    let failed = compose(MenuState { count: -1 })
+    assert failed[0].detail == "Close and reopen this menu to try again."
+    let none = compose(MenuState { count: 0 })
+    assert none[0].title == "No displays online"
+    assert has(failed, "Quit BloodierDisplay") && has(none, "Quit BloodierDisplay")
+    provide { UI, DisplayAPI } { assert_builds(failed) }
+    provide { UI, DisplayAPI } { assert_builds(none) }
+    let waiting = waiting_rows()
+    assert waiting.len() == 1 && row_action(waiting[0]).button.op == 0
+    provide { UI, DisplayAPI } { assert_builds(waiting) }
+}
+
+test "dimming can always be removed and is never mixed with hardware levels" {
+    let state = state_fixture(pair()[..1])
+    let shade = Brightness { method: "software", percent: 25, minimum: 10 }
+    state.panels[0].screen.display.brightness = .Some(shade.clone())
+    state.panels[0].dimmer = .Some(shade.clone())
+    let rows = compose(state)
+    assert !has(rows, "Brightness Level")
+    let picked = [row.title.clone() for row in rows if row.selected && row_action(row).button.op == DIM]
+    assert picked.len() == 1 && picked[0] == "Dim to 25%"
+    for i in 0..rows.len() {
+        if rows[i].kind == "brightness" {
+            assert rows[i + 1].title == "Remove Dimming"
+            assert row_action(rows[i + 1]).button == Button { op: DIM, display: 1, value: 100 }
+        }
+    }
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+    assert !has(compose(state_fixture(pair()[..1])), "Remove Dimming")
+}
+
+test "a chosen level uses only the method named by its menu" {
+    provide { std.sys.Stdio.Capture, Lamps(57, 100, true) } {
+        assert choose_level(test_panel(), Button { op: LEVEL, display: 7, value: 75 }) == 75
+        assert choose_level(test_panel(), Button { op: DIM, display: 7, value: 25 }) == 25
+        assert choose_level(test_panel(), Button { op: LEVEL, display: 8, value: 25 }) == -1
+        assert choose_level(test_panel(), Button { op: DIM, display: 7, value: 5 }) == -3
+        assert std.sys.Stdio.Capture.stderr_text()? == "native 7 75\noverlay 7 25\n"
+    }
+    // The hardware stopped responding, so its menu must not start dimming.
+    provide { std.sys.Stdio.Capture, Lamps(-1, 100, false) } {
+        assert choose_level(test_panel(), Button { op: LEVEL, display: 7, value: 50 }) == -1
+        assert std.sys.Stdio.Capture.stderr_text()? == "probe 7\n"
+    }
+    provide { std.sys.Stdio.Capture, Lamps(57, 40, true) } {
+        assert choose_level(test_panel(), Button { op: LEVEL, display: 7, value: 50 }) == -1
+        assert choose_level(test_panel(), Button { op: DIM, display: 7, value: 100 }) == 100
+        assert std.sys.Stdio.Capture.stderr_text()? == "overlay 7 100\n"
+    }
+}
+
+test "favourites list choices first and describe a missing timing" {
+    let s = fixture()
+    let slots: Vec<SavedMode> = [menu_slot(s.modes, 1, fingerprint(s.modes[1])), menu_slot(s.modes, 2, "1920:1080:1920:1080:60000"),
+                 menu_slot(s.modes, 3, ""), menu_slot(s.modes, 4, "nonsense"), menu_slot(s.modes, 5, "")]
+    let rows: Vec<Row> = []
+    add_favourites(mut rows, s.display, .Some(slots.clone()), true)
+    assert rows[1].button == .Some(Button { op: USE, display: 7, value: 1 }) && !rows[1].selected
+    assert rows[1].title == "1 · 1440 × 900 HiDPI · 59.94 Hz"
+    assert rows[2].title == "2 · 1920 × 1080 · 60 Hz" && rows[2].button is .None && !rows[2].detail.is_empty()
+    assert rows[3].title == "4 · Unreadable timing" && rows[3].button is .None
+    let saves = [row_action(row).button.value for row in rows if row_action(row).button.op == SAVE]
+    let clears = [row_action(row).button.value for row in rows if row_action(row).button.op == CLEAR]
+    assert saves == [1u64, 2, 3, 4, 5] && clears == [1u64, 2, 4]
+    assert has(rows, "Slot 1 · Replace 1440 × 900 HiDPI · 59.94 Hz") && has(rows, "Slot 3 · Empty")
+    // Saving and clearing never sit beside a recall choice.
+    for row in rows {
+        let op = row_action(row).button.op
+        if op == SAVE || op == CLEAR { assert row.depth == 2 }
+    }
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+
+    rows.clear()
+    add_favourites(mut rows, s.display, .Some(slots.clone()), false)
+    assert has(rows, "Current timing cannot be saved") && !has(rows, "Save Current Mode")
+    rows.clear()
+    add_favourites(mut rows, s.display, .None, true)
+    assert rows.len() == 2 && rows[1].title == "Favourites unavailable"
+}
+
+test "shortcut menu shows each chord without changing its title" {
+    let rows: Vec<Row> = []
+    shortcut_rows(mut rows, [KeyState { id: 1, choice: 1 }, KeyState { id: 2, choice: 1, conflict: true }, KeyState { id: 3 }], 0, "")
+    let groups = [row.clone() for row in rows if row.kind == "group" && row.depth == 1]
+    assert groups[0].title == "All Shortcuts"
+    assert groups[1].title == "Brightness Down" && groups[1].detail == "⌃⌥⌘−"
+    assert groups[2].title == "Brightness Up" && groups[2].detail.contains("Unavailable")
+    assert groups[3].title == "Favourite 1" && groups[3].detail == "Off"
+    for row in rows {
+        if row.button is .Some(b) { if b.value / 3 == 2 { assert !row.selected } }
+    }
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "scripting identifiers name one action each and ignore wording" {
+    let state = state_fixture(trio())
+    let rows = compose(state)
+    let seen = Map.new<str, MenuAction>()
+    for row in rows {
+        let id = row_identifier(row)
+        let action = row_action(row)
+        if action.button.op != 0 || row.kind == "group" { assert !id.is_empty() }
+        if id.is_empty() { continue }
+        if seen.lookup(id) is .Some(other) {
+            // A mode is offered under both Resolution and Refresh Rate.
+            assert action.button.op == SET_MODE && other.button == action.button
+        } else { seen.insert(move id, action) }
+    }
+    for id in ["bd.arrangement", "bd.brightness.2", "bd.mode.2.12", "bd.main.3", "bd.mirror.1.2", "bd.level.3.75",
+               "bd.dim.1.100", "bd.identify.0", "bd.identify.2", "bd.favourite.save.1.5", "bd.shortcut.0.0",
+               "bd.shortcut.7.2", "bd.group.2.Display Options", "bd.login", "bd.reset", "bd.quit"] { assert seen.contains(id) }
+    for n in mut state.names { n.name = "Renamed" }
+    let renamed = compose(state)
+    for i in 0..rows.len() {
+        if row_action(rows[i]).button.op != 0 { assert row_identifier(rows[i]) == row_identifier(renamed[i]) }
+    }
+}
+
+test "added tools and display controls appear in their own places" {
+    let state = state_fixture(pair())
+    state.tools.push(Row { depth: 0, title: "Tool", kind: "group" })
+    state.tools.push(button_row(1, "Tool choice", Button { op: SLEEP_RULE }))
+    state.panels[1].controls.push(button_row(1, "Control", Button { op: 40, display: 2 }))
+    let rows = compose(state)
+    let parent = ""
+    let owner = 0u64
+    for row in rows {
+        if row.title == "Keyboard Shortcuts" { assert parent == "Tool" }
+        if row.title == "Control" { assert parent == "Display Options" && owner == 2 }
+        if row.depth == 0 { parent = row.title.clone() }
+        if row.depth == 0 && row.kind == "header" { owner = row.display }
+    }
+    assert has(rows, "Control") && has(rows, "Tool choice")
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "a confirmation names the screens and the exact change" {
+    let names = [Named { id: 1, name: "Studio Display" }, Named { id: 2, name: "Display 2" }]
+    let move_to = Placement { display: 2, anchor: 1, side: LEFT, alignment: 0 }
+    let action = MenuAction { button: Button { op: POSITION }, placement: move_to }
+    assert action_prompt(action, names) == "Move Display #2 to the left of Studio Display #1, with top edges aligned."
+    action.placement = Placement { display: 2, anchor: 1, side: BELOW }
+    assert action_prompt(action, names) == "Move Display #2 below Studio Display #1, centred."
+    action.placement = Placement { display: 1 }
+    assert action_prompt(action, names) == "Make Studio Display #1 the main display."
+    let mirror = MenuAction { button: Button { op: MIRROR, display: 2, value: 1 } }
+    assert action_prompt(mirror, names) == "Show Studio Display #1 on Display #2."
+    mirror.button.value = 0
+    assert action_prompt(mirror, names) == "Extend the desktop to Display #2."
+    assert action_prompt(MenuAction { button: Button { op: SET_MODE, display: 1 } }, names) == ""
+}
+
+test "only unmodified Escape cancels a preview through the countdown" {
+    assert cancel_key(53, 0) && cancel_key(53, 0x10000)
+    assert !cancel_key(36, 0) && !cancel_key(49, 0)
+    for modifier in [0x20000u64, 0x40000, 0x80000, 0x100000] { assert !cancel_key(53, modifier) }
+}
+
+test "every dialog can fall back to a visible screen, without moving a visible dialog" {
+    let screens = [AlertScreen { id: 8, unviewed: true }, AlertScreen { id: 0 }, AlertScreen { id: 9 }]
+    assert recovery_screen(8, screens) == .Some(2u64)
+    assert recovery_screen(0, screens) == .Some(2u64)
+    assert recovery_screen(99, screens) == .Some(2u64)
+    assert recovery_screen(9, screens) is .None
+    assert recovery_screen(8, screens[..2]) is .None
+    assert recovery_screen(0, []) is .None
+}
+
+test "compact previews leave space for controls on small desktops" {
+    assert compact_preview(300.0) && compact_preview(321.0)
+    assert compact_preview(384.0) && !compact_preview(600.0)
+}
+
+test "a preview can be recovered on a visible screen off the desktop origin" {
+    let panel = rect(0.0, 0.0, 400.0, 200.0)
+    let left = recovery_origin(rect(-1512.0, -149.0, 1512.0, 920.0), panel)
+    assert left.x == -956.0 && left.y == 211.0
+    let above = recovery_origin(rect(80.0, 800.0, 1280.0, 780.0), panel)
+    assert above.x == 520.0 && above.y == 1090.0
+    let tiny = recovery_origin(rect(10.0, 70.0, 320.0, 180.0), panel)
+    assert tiny.x == 10.0 && tiny.y == 70.0
+}
+
+test "the countdown never promises more than 15 seconds or less than zero" {
+    assert countdown(15.0) == "Reverting in 15 seconds" && countdown(99.0) == countdown(15.0)
+    assert countdown(13.998) == "Reverting in 14 seconds" && countdown(1.01) == "Reverting in 1 second"
+    assert countdown(0.0) == "Reverting in 0 seconds" && countdown(-4.0) == countdown(0.0)
+}
+
+priv extern service TimerCheck {
+    fn main_loop() -> u64 = "CFRunLoopGetMain"
+    fn contains_timer(run: u64, timer: QuartzRef, mode: QuartzRef) -> u8 = "CFRunLoopContainsTimer"
+}
+
+test "a preview timer stays registered during menu tracking and leaves both modes on cleanup" {
+    provide { UI, DisplayAPI, TimerCheck } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let main_loop = TimerCheck.main_loop()
+        let tracking = global_string(UI.tracking_mode())
+        let modal = global_string(UI.modal_mode())
+        assert tracking.raw != 0 && modal.raw != 0 && tracking.raw != modal.raw
+        let timer = UI.timer(UI.timer_class(), 15.0, controller(), UI.sel(c"tick:"), .None, false)
+        modal_timer(timer)
+        let in_modal = TimerCheck.contains_timer(main_loop, timer, modal)
+        let in_menu = TimerCheck.contains_timer(main_loop, timer, tracking)
+        UI.invalidate(timer)
+        assert in_modal == 1 && in_menu == 1
+        assert TimerCheck.contains_timer(main_loop, timer, modal) == 0
+        assert TimerCheck.contains_timer(main_loop, timer, tracking) == 0
+    }
+}
+
+test "the countdown updates only its own label and tolerates a finished alert" {
+    provide { UI, DisplayAPI, VirtualAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        assert controller().raw != 0
+        count_down(0, 0, 0)
+        let label = UI.label(UI.label_class(), ns("waiting"))
+        DisplayAPI.set(quartz_local(), label, quartz_key(c"BDCountdown"))
+        count_down(0, 0, 0)
+        assert quartz_text(VirtualAPI.value(label)) == "waiting"
+        DisplayAPI.set(quartz_local(), UI.date(UI.date_class(), 9.0), quartz_key(c"BDDeadline"))
+        count_down(0, 0, 0)
+        assert quartz_text(VirtualAPI.value(label)) == "Reverting in 9 seconds"
+        DisplayAPI.remove(quartz_local(), quartz_key(c"BDCountdown"))
+        DisplayAPI.remove(quartz_local(), quartz_key(c"BDDeadline"))
+    }
+}
+
+test "only an unverified rollback offers to quit" {
+    provide { std.sys.Stdio.Capture } {
+        for failure in [3u64, 5, 6] {
+            provide { Recorder(false, failure) } { assert preview_stuck(switch_mode(fixture(), 12, false)) }
+        }
+        for failure in [0u64, 1, 2, 4] {
+            provide { Recorder(true, failure) } { assert !preview_stuck(switch_mode(fixture(), 12, false)) }
+        }
+        let go = Placement { display: 2 }
+        provide { DeskTest(false, 3) } { assert preview_stuck(arrange(pair(), go, false)) }
+        for failure in [0u64, 1, 2] {
+            provide { DeskTest(true, failure) } { assert !preview_stuck(arrange(pair(), go, false)) }
+        }
+        provide { TrialMirror(false, 4) } { assert preview_stuck(mirror_change(mirror_pair(), 7, 9, false)) }
+        for failure in [0u64, 1, 2, 3] {
+            provide { TrialMirror(true, failure) } { assert !preview_stuck(mirror_change(mirror_pair(), 7, 9, false)) }
+        }
+        assert preview_stuck(rejected_layout(-2)) && !preview_stuck(rejected_layout(-3))
+        assert !preview_stuck(refused("Could not restore a saved favourite."))
+        assert preview_stuck(unresolved_preview("Unverified."))
+    }
+}
+
+test "dragging moves one tile in the drawing and leaves the others still" {
+    let v = trio()
+    let checked = 0u64
+    for moved in 1..=3 {
+        for side in 1..=4 {
+            let anchor: u64 = if moved == 1 { 2 } else { 1 }
+            let .Some(after) = place_in(v, Placement { display: moved, anchor, side }) else { continue }
+            checked += 1
+            let map = steady_map(v, mut after[..], moved)
+            for i in 0..v.len() {
+                if v[i].id != moved { assert after[i].x == v[i].x && after[i].y == v[i].y }
+                for t in [v[i], after[i]] {
+                    let r = mapped(map, t)
+                    assert r.x > 18.9 && r.x + r.width < 265.1 && r.y > 29.9 && r.y + r.height < 134.1
+                }
+            }
+        }
+    }
+    assert checked >= 6
+}
+
+test "the arrangement view stays centred when long names widen the menu" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let names = [Named { id: 1, name: "Built-in Retina Display", built_in: true }, Named { id: 2, name: "LG" }]
+        assert tile_name(names, 1) == "Built-in" && tile_name(names, 2) == "LG" && tile_name(names, 3) == ""
+        let outer = canvas(pair(), names, new_menu(ns("Fixture"))).get()?
+        UI.frame(outer, move rect(0.0, 0.0, 400.0, 144.0))
+        let root = DisplayAPI.at(UI.children(outer), 0)
+        let area = UI.bounds(root)
+        assert area.x == 58.0 && area.width == 284.0
+        assert DisplayAPI.count(UI.children(root)) == 4
+        // The name fits a wide tile and stays above the hint.
+        let box = DisplayAPI.at(UI.children(root), 0)
+        let number = UI.bounds(DisplayAPI.at(UI.children(box), 0))
+        let name = UI.bounds(DisplayAPI.at(UI.children(box), 1))
+        assert name.width > 0.0 && number.y >= name.y + name.height
+    }
+}
+
+test "VoiceOver hears the arrangement in words" {
+    let names = [Named { id: 1, name: "Studio Display" }]
+    let v = pair()
+    assert arrangement_sentence(v, names).starts_with(
+        "Arrangement of 2 displays. Studio Display #1 is the main display. Display #2 is to the right.")
+    v[1].x = 0
+    v[1].y = -1080
+    assert arrangement_sentence(v, names).contains("Display #2 is above.")
+}

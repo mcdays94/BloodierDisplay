@@ -1,0 +1,208 @@
+namespace bloodier
+
+// Quartz measures down from the top left. NSView measures up from the
+// bottom left. Keep this transform fixed while reading a pointer delta.
+@derive(Copy)
+priv struct CanvasMap { scale: f64, left: f64, top: f64 }
+
+priv fn canvas_map(tiles: [Tile]) -> CanvasMap {
+    let x = tiles[0].x
+    let y = tiles[0].y
+    let right = x + tiles[0].width
+    let bottom = y + tiles[0].height
+    for t in tiles {
+        x = std.num.min(x, t.x)
+        y = std.num.min(y, t.y)
+        right = std.num.max(right, t.x + t.width)
+        bottom = std.num.max(bottom, t.y + t.height)
+    }
+    let sx = 246.0 / (right - x).to_f64()
+    let sy = 104.0 / (bottom - y).to_f64()
+    let scale = if sx < sy { sx } else { sy }
+    CanvasMap { scale, left: 142.0 - (x + right).to_f64() * scale / 2.0,
+                top: 82.0 + (y + bottom).to_f64() * scale / 2.0 }
+}
+
+priv fn mapped(map: CanvasMap, t: Tile) -> QuartzRect {
+    rect(map.left + t.x.to_f64() * map.scale, map.top - (t.y + t.height).to_f64() * map.scale,
+         t.width.to_f64() * map.scale, t.height.to_f64() * map.scale)
+}
+
+// A placement moves the origin with the main screen. Undo that shift so the
+// other screens hold still in the drawing, and fit both positions in view.
+priv fn steady_map(before: [Tile], mut after: [Tile], moved: u64) -> CanvasMap {
+    let all = Vec.with_capacity<Tile>(before.len() * 2)
+    let dx: i64 = 0
+    let dy: i64 = 0
+    for i in 0..before.len() {
+        all.push(before[i])
+        if before[i].id != moved { dx = before[i].x - after[i].x; dy = before[i].y - after[i].y }
+    }
+    for t in mut after {
+        t.x += dx
+        t.y += dy
+        all.push(t)
+    }
+    canvas_map(all)
+}
+
+priv fn centre_label(label: QuartzRef, size: QuartzRect, width: f64, y: f64) needs { UI } {
+    UI.frame(label, move rect((width - size.width) / 2.0, y, size.width, size.height))
+}
+
+priv fn draw_canvas(view: QuartzRef, map: CanvasMap, tiles: [Tile], selected: u64) needs { UI, DisplayAPI } {
+    let children = UI.children(view)
+    let accent = UI.accent(UI.color_class())
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        let box = DisplayAPI.at(children, i)
+        let layer = UI.layer_ref(box)
+        let area = mapped(map, t)
+        let short = if area.width < area.height { area.width } else { area.height }
+        let gap = if short < 18.0 { short / 10.0 } else { 1.75 }
+        let w = area.width - 2.0 * gap
+        let h = area.height - 2.0 * gap
+        UI.frame(box, move rect(area.x + gap, area.y + gap, w, h))
+        let picked = t.id == selected
+        let color = if picked || t.main { accent } else { UI.secondary(UI.color_class()) }
+        UI.radius(layer, if short < 56.0 { short / 8.0 } else { 7.0 })
+        UI.border(layer, if picked { 2.0 } else { 1.0 })
+        UI.stroke(layer, UI.cg(UI.alpha(color, if picked { 1.0 } else { 0.65 })))
+        UI.fill(layer, UI.cg(UI.alpha(color, if picked { 0.32 } else { 0.13 })))
+        let label = DisplayAPI.at(UI.children(box), 0)
+        let name = DisplayAPI.at(UI.children(box), 1)
+        UI.fit(label)
+        UI.fit(name)
+        let size = UI.bounds(label)
+        let sub = UI.bounds(name)
+        let named = sub.width > 4.0 && sub.width + 8.0 <= w && size.height + sub.height + 14.0 <= h
+        let base = if named { (h - size.height - sub.height) / 2.0 } else { (h - size.height) / 2.0 }
+        if size.width + 6.0 <= w && size.height + 12.0 <= h {
+            centre_label(label, size, w, if named { base + sub.height } else { base })
+        } else { UI.frame(label, move rect(0.0, 0.0, 0.0, 0.0)) }
+        if named { centre_label(name, sub, w, base) } else { UI.frame(name, move rect(0.0, 0.0, 0.0, 0.0)) }
+        if t.main {
+            let bar = DisplayAPI.at(UI.children(box), 2)
+            if short > 14.0 { UI.frame(bar, move rect(4.0, h - 6.0, w - 8.0, 3.0)) }
+            else { UI.frame(bar, move rect(0.0, 0.0, 0.0, 0.0)) }
+        }
+    }
+    let hint = DisplayAPI.at(children, tiles.len())
+    UI.text(hint, ns(if selected == 0 { "Drag to arrange · Bar marks main display" }
+                     else { "Release to preview · Esc to cancel" }))
+}
+
+priv fn tile_name(names: [Named], id: u64) -> str {
+    for n in names { if n.id == id { return if n.built_in { "Built-in" } else { n.name.clone() } } }
+    ""
+}
+
+priv fn canvas(tiles: [Tile], names: [Named], menu: QuartzRef) -> Option<QuartzRef> needs { UI, DisplayAPI } {
+    if tiles.len() < 2 || !valid_layout(tiles) { return .None }
+    let name = c"BloodierDragSurface"
+    let cls = UI.find(name)
+    if cls == 0 {
+        cls = UI.subclass(UI.view_class(), name, 0)
+        if cls == 0 { return .None }
+        if !bind(cls, c"mouseDown:", UI.drag_fn().raw()) { UI.dispose(cls); return .None }
+        UI.register(cls)
+    }
+    let frame = rect(0.0, 0.0, 284.0, 144.0)
+    let root = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move frame))
+    for t in tiles {
+        let box = UI.auto(UI.create(UI.view_class()))
+        UI.wants_layer(box, true)
+        let label = label_at(box, "#${t.id}", frame)
+        UI.font(label, UI.digits(UI.font_class(), 12.0, 0.23))
+        let name = label_at(box, tile_name(names, t.id), frame)
+        UI.font(name, UI.digits(UI.font_class(), 10.0, 0.0))
+        UI.color(name, UI.secondary(UI.color_class()))
+        if t.main {
+            let bar = UI.auto(UI.create(UI.view_class()))
+            UI.wants_layer(bar, true)
+            UI.fill(UI.layer_ref(bar), UI.cg(UI.accent(UI.color_class())))
+            UI.radius(UI.layer_ref(bar), 1.5)
+            UI.append(box, bar)
+        }
+        UI.append(root, box)
+    }
+    let hint = label_at(root, "", rect(0.0, 5.0, 284.0, 18.0))
+    UI.font(hint, UI.digits(UI.font_class(), 11.0, 0.0))
+    UI.align(hint, 1) // NSTextAlignmentCenter on arm64
+    UI.color(hint, UI.secondary(UI.color_class()))
+    let overlay = UI.auto(UI.init_view(UI.alloc(QuartzRef { raw: cls }), move frame))
+    UI.accessible(overlay, true)
+    UI.role(overlay, ns("AXImage"))
+    UI.identifier(overlay, ns("bd.arrangement"))
+    UI.accessibility(overlay, ns(arrangement_sentence(tiles, names)))
+    UI.tip(overlay, ns("Drag to a shared edge. Option-click to identify the screen."))
+    // The menu owns the surface. Keep only a non-retaining back reference.
+    UI.associate(overlay, UI.drag_fn().raw(), menu.raw, 0)
+    UI.append(root, overlay)
+    draw_canvas(root, canvas_map(tiles), tiles, 0)
+    // The menu stretches its item to fit long names. Keep the map centred.
+    let outer = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move frame))
+    UI.resize(outer, 2)
+    UI.resize(root, 5)
+    UI.append(outer, root)
+    .Some(outer)
+}
+
+// NSEventMask uses the event type as a bit index. Left drag is 6, not 5.
+priv const DRAG_EVENTS: u64 = (1 << 2) | (1 << 6) | (1 << 10)
+
+priv fn track_drag(surface: QuartzRef, event: QuartzRef) needs { UI, DisplayAPI } {
+    let .Some(window) = UI.window(surface) else { return }
+    let .Some(root) = UI.parent(surface) else { return }
+    let tiles = desktop()
+    if busy() || !valid_layout(tiles) || DisplayAPI.count(UI.children(root)) != tiles.len() + 2 { return }
+    let map = canvas_map(tiles)
+    let down = UI.convert(surface, move UI.location(event), .None)
+    for t in tiles {
+        if !contains_point(mapped(map, t), down) { continue }
+        if (UI.flags(event) & 0x80000) != 0 { let _ = identify(t.id, false); return }
+        let deadline = UI.date(UI.date_class(), 20.0)
+        let tracking = global_string(UI.tracking_mode())
+        let preview = tiles.clone()
+        let choice = Placement { display: 0 }
+        let released = false
+        // Left mouse up, left drag or key down. Never poll for input.
+        while !released {
+            let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+            defer DisplayAPI.drain(pool)
+            let .Some(e) = UI.next(window, DRAG_EVENTS, deadline, tracking, true) else { break }
+            let kind = UI.event_type(e)
+            if kind == 10 {
+                if UI.key_code(e) == 53 { break }
+                continue
+            }
+            released = kind == 2
+            let point = UI.convert(surface, move UI.location(e), .None)
+            let dx = point.x - down.x
+            let dy = down.y - point.y
+            let candidate = if dx * dx + dy * dy < 16.0 { Placement { display: 0 } }
+                else { nearest(tiles, t.id, t.x + (dx / map.scale).round().to_i64(),
+                               t.y + (dy / map.scale).round().to_i64(), mut preview[..]) }
+            if candidate != choice {
+                choice = candidate
+                if choice.display != 0 {
+                    let steady = steady_map(tiles, mut preview[..], t.id)
+                    draw_canvas(root, steady, preview, t.id)
+                } else { draw_canvas(root, map, tiles, 0) }
+                UI.draw(root)
+            }
+        }
+        draw_canvas(root, map, tiles, 0)
+        if released && choice.display != 0 {
+            keep_action(surface, MenuAction { button: Button { op: POSITION }, placement: choice })
+            queue_action(surface)
+            UI.cancel(QuartzRef { raw: UI.associated(surface, UI.drag_fn().raw()) })
+        }
+        return
+    }
+}
+
+@c_fn("bloodier_drag")
+pub fn drag_surface(surface: u64, _cmd: u64, event: u64) {
+    provide { UI, DisplayAPI } { track_drag(QuartzRef { raw: surface }, QuartzRef { raw: event }) }
+}

@@ -1,0 +1,341 @@
+namespace bloodier
+
+// The first launch, opening the app again, and the choices about the app
+// itself. A full menu bar hides the icon, so neither can depend on it.
+priv const LOGIN: u64 = 32
+priv const RESET: u64 = 33
+priv const WELCOME: u64 = 34 // 0 done, 1 quit the other display app
+priv const WELCOMED: str = "welcome.v1"
+priv const PAGE_WIDTH: f64 = 380.0
+priv const PAGE_EDGE: f64 = 22.0
+
+priv struct Found { name: str, note: str, works: bool }
+
+priv struct Welcome {
+    displays: Vec<Found> = [],
+    rival: str = "",
+    hidden: bool = false,
+    keys: bool = true,
+    login: bool = false,
+}
+
+priv fn found(d: Display, level: Option<Brightness>) -> Found {
+    let note = if !d.active { "Inactive" } else if d.mirrored { "Mirrored" }
+        else if level is .Some(l) {
+            match light_method(l) { 1 => "Brightness works", 2 => "Hardware brightness works", _ => "Software dimming works" }
+        } else { "No brightness control" }
+    Found { name: d.name.clone(), note, works: d.active && !d.mirrored && level.is_some() }
+}
+
+priv fn welcome_title(displays: [Found]) -> str {
+    for d in displays { if d.works { return "Your displays are ready" } }
+    "Welcome to BloodierDisplay"
+}
+
+// Another display app would answer the same keys and move the same monitors.
+priv fn other_app(i: u64) -> std.ffi.CStr {
+    match i {
+        0 => c"pro.betterdisplay.BetterDisplay", 1 => c"fyi.lunar.Lunar",
+        2 => c"app.monitorcontrol.MonitorControl", _ => c"me.guillaumeb.MonitorControl",
+    }
+}
+
+priv fn rival() -> str needs { UI, DisplayAPI } {
+    for i in 0..4 {
+        if DisplayAPI.count(UI.running(UI.running_class(), quartz_key(other_app(i)))) == 0 { continue }
+        return match i { 0 => "BetterDisplay", 1 => "Lunar", _ => "MonitorControl" }
+    }
+    ""
+}
+
+priv fn quit_rival() needs { UI, DisplayAPI } {
+    for i in 0..4 {
+        let apps = UI.running(UI.running_class(), quartz_key(other_app(i)))
+        for n in 0..DisplayAPI.count(apps) { let _ = UI.quit(DisplayAPI.at(apps, n)) }
+    }
+    // Give it time to save and close, then show what is still open.
+    UI.later(controller(), UI.sel(c"openApp:"), .None, 1.5)
+}
+
+// macOS moves an icon that does not fit off every screen.
+priv fn icon_hidden() -> bool needs { UI, DisplayAPI } {
+    let item = quartz_get(quartz_local(), c"BDStatus")
+    if item.raw == 0 { return false }
+    let .Some(window) = UI.window(UI.button(item)) else { return true }
+    let area = UI.bounds(window)
+    let middle = Point { x: area.x + area.width / 2.0, y: area.y + area.height / 2.0 }
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        if contains_point(UI.bounds(DisplayAPI.at(screens, i)), middle) { return false }
+    }
+    true
+}
+
+// 0 off, 1 on, 2 waiting for approval in System Settings, 3 not found.
+priv fn login_state() -> i64 needs { UI } { UI.login_status(UI.login_item(UI.login_class())) }
+
+priv fn change_login(on: bool) needs { UI, DisplayAPI } {
+    let item = UI.login_item(UI.login_class())
+    let _ = if on { UI.add_login(item, 0) } else { UI.remove_login(item, 0) }
+    let state = UI.login_status(item)
+    if (state == 1) == on && state != 2 { return }
+    if on && state == 2 {
+        explain("macOS needs your approval", "Switch on BloodierDisplay under Login Items in System Settings.")
+        UI.login_settings(UI.login_class())
+    } else { explain("The login choice was not changed", "macOS did not save it.") }
+}
+
+@derive(Copy)
+priv struct Page { view: QuartzRef, height: f64 }
+
+// Positions count down from the top. AppKit counts up from the bottom.
+priv fn put(page: Page, view: QuartzRef, x: f64, top: f64, width: f64, height: f64) needs { UI } {
+    UI.frame(view, move rect(x, page.height - top - height, width, height))
+    UI.append(page.view, view)
+}
+
+priv fn words(text: str, size: f64, weight: f64, quiet: bool) -> QuartzRef needs { UI, DisplayAPI } {
+    let label = UI.label(UI.label_class(), ns(text))
+    UI.font(label, UI.digits(UI.font_class(), size, weight))
+    if quiet { UI.color(label, UI.secondary(UI.color_class())) }
+    UI.fit(label)
+    label
+}
+
+priv fn rule(page: Page, top: f64) needs { UI } {
+    let line = UI.auto(UI.init_view(UI.alloc(UI.box_class()), move rect(0.0, 0.0, 10.0, 1.0)))
+    UI.box_type(line, 2) // NSBoxSeparator
+    put(page, line, PAGE_EDGE, top, PAGE_WIDTH - PAGE_EDGE * 2.0, 1.0)
+}
+
+priv fn tinted(page: Page, color: QuartzRef, x: f64, top: f64, width: f64, height: f64, radius: f64) needs { UI } {
+    let shape = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move rect(0.0, 0.0, width, height)))
+    UI.wants_layer(shape, true)
+    UI.fill(UI.layer_ref(shape), UI.cg(color))
+    UI.radius(UI.layer_ref(shape), radius)
+    put(page, shape, x, top, width, height)
+}
+
+priv fn paragraph(page: Page, text: str, x: f64, top: f64, lines: f64, quiet: bool) needs { UI, DisplayAPI } {
+    let label = words(text, 12.0, 0.0, quiet)
+    UI.shorten(label, 0) // NSLineBreakByWordWrapping
+    put(page, label, x, top, PAGE_WIDTH - x * 2.0, lines * 15.0 + 2.0)
+}
+
+priv fn page_button(title: str, action: Button) -> QuartzRef needs { UI, DisplayAPI } {
+    let button = UI.push(UI.button_class(), ns(title), controller(), UI.sel(c"choose:"))
+    keep_action(button, MenuAction { button: action })
+    UI.identifier(button, ns("bd.welcome.${action.value}"))
+    UI.fit(button)
+    button
+}
+
+priv fn toggle(page: Page, top: f64, title: str, note: str, on: bool, key: std.ffi.CStr) needs { UI, DisplayAPI } {
+    let label = words(title, 13.0, 0.0, false)
+    put(page, label, PAGE_EDGE - 2.0, top + 10.0, 260.0, 17.0)
+    if !note.is_empty() { put(page, words(note, 11.0, 0.0, true), PAGE_EDGE - 2.0, top + 27.0, 260.0, 15.0) }
+    let height = if note.is_empty() { 37.0 } else { 52.0 }
+    let switch = UI.auto(UI.create(UI.switch_class()))
+    UI.set_value(switch, if on { 1 } else { 0 })
+    UI.accessibility(switch, ns(title))
+    UI.identifier(switch, quartz_key(key))
+    UI.fit(switch)
+    let size = UI.bounds(switch)
+    put(page, switch, PAGE_WIDTH - PAGE_EDGE - size.width, top + (height - size.height) / 2.0, size.width, size.height)
+    DisplayAPI.set(quartz_local(), switch, quartz_key(key))
+}
+
+priv fn page_height(w: Welcome) -> f64 {
+    let rows = std.num.max(w.displays.len(), 1u64).to_f64() * 36.0
+    let warning = if w.rival.is_empty() { 0.0 } else { 88.0 }
+    rows + warning + if w.hidden { 378.0 } else { 331.0 }
+}
+
+priv fn welcome_page(w: Welcome) -> QuartzRef needs { UI, DisplayAPI } {
+    let height = page_height(w)
+    let view = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move rect(0.0, 0.0, PAGE_WIDTH, height)))
+    let page = Page { view, height }
+    let inner = PAGE_WIDTH - PAGE_EDGE * 2.0
+    let icon = UI.auto(UI.init_view(UI.alloc(UI.image_view_class()), move rect(0.0, 0.0, 72.0, 72.0)))
+    UI.image(icon, UI.app_icon(app()))
+    put(page, icon, (PAGE_WIDTH - 72.0) / 2.0, 26.0, 72.0, 72.0)
+    let title = words(welcome_title(w.displays), 18.0, 0.3, false)
+    let size = UI.bounds(title)
+    put(page, title, ((PAGE_WIDTH - size.width) / 2.0).round(), 108.0, size.width, size.height)
+
+    let top = 144.0
+    if w.displays.is_empty() { paragraph(page, "No displays are connected.", PAGE_EDGE - 2.0, top + 9.0, 1.0, true); top += 36.0 }
+    for i in 0..w.displays.len() {
+        let d = w.displays[i].clone()
+        if i != 0 { rule(page, top) }
+        let color = if d.works { UI.green(UI.color_class()) } else { UI.secondary(UI.color_class()) }
+        tinted(page, color, PAGE_EDGE, top + 15.0, 7.0, 7.0, 3.5)
+        let note = words(d.note, 11.0, 0.0, true)
+        let wide = UI.bounds(note).width
+        put(page, note, PAGE_WIDTH - PAGE_EDGE - wide, top + 11.0, wide, 15.0)
+        let name = words(d.name, 13.0, 0.0, false)
+        UI.shorten(name, 4) // NSLineBreakByTruncatingTail
+        put(page, name, PAGE_EDGE + 13.0, top + 10.0, inner - wide - 23.0, 17.0)
+        top += 36.0
+    }
+    top += 10.0
+    let orange = UI.alpha(UI.orange(UI.color_class()), 0.16)
+    if !w.rival.is_empty() {
+        tinted(page, orange, PAGE_EDGE, top, inner, 76.0, 9.0)
+        paragraph(page, "${w.rival} is also open. Both apps would answer the brightness keys.", PAGE_EDGE + 10.0, top + 9.0, 2.0, false)
+        let quit = page_button("Quit ${w.rival}", Button { op: WELCOME, value: 1 })
+        put(page, quit, PAGE_EDGE + 8.0, top + 45.0, UI.bounds(quit).width, 24.0)
+        top += 88.0
+    }
+    toggle(page, top, "Use Mac brightness keys", "On the display under the pointer", w.keys, c"BDWelcomeKeys")
+    rule(page, top + 52.0)
+    toggle(page, top + 53.0, "Open at login", "", w.login, c"BDWelcomeLogin")
+    top += 98.0
+    if w.hidden {
+        tinted(page, orange, PAGE_EDGE, top, inner, 66.0, 9.0)
+        paragraph(page, "macOS is hiding this app's icon, usually because the menu bar is full. Open BloodierDisplay again at any time to get its menu.",
+                  PAGE_EDGE + 10.0, top + 9.0, 3.0, false)
+        top += 78.0
+    } else {
+        paragraph(page, "The rest is in the menu bar, under the two-screens icon.", PAGE_EDGE - 2.0, top, 1.0, true)
+        top += 31.0
+    }
+    let done = page_button("Done", Button { op: WELCOME })
+    UI.key(done, quartz_key(c"\r"))
+    let width = UI.bounds(done).width + 14.0
+    put(page, done, PAGE_WIDTH - PAGE_EDGE - width, top, width, 28.0)
+    view
+}
+
+priv fn welcome_state() -> Welcome needs { UI, DisplayAPI, LightIO } {
+    let w = Welcome { rival: rival(), hidden: icon_hidden(), login: login_state() == 1 }
+    // Keep what the user already switched when the page is drawn again.
+    let keys = quartz_get(quartz_local(), c"BDWelcomeKeys")
+    if keys.raw != 0 {
+        w.keys = UI.value(keys) != 0
+        w.login = UI.value(quartz_get(quartz_local(), c"BDWelcomeLogin")) != 0
+    }
+    if platform_scan() <= 0 { return move w }
+    for i in 0..platform_count() { w.displays.push(found(read_display(i), brightness_for(platform_panel(i)))) }
+    move w
+}
+
+priv fn pointer_area() -> QuartzRect needs { UI, DisplayAPI } {
+    let cursor = UI.pointer(UI.event_class())
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        let screen = DisplayAPI.at(screens, i)
+        if contains_point(UI.bounds(screen), cursor) { return UI.visible(screen) }
+    }
+    if DisplayAPI.count(screens) == 0 { rect(0.0, 0.0, 0.0, 0.0) } else { UI.visible(DisplayAPI.at(screens, 0)) }
+}
+
+// Draw it again in place when something it shows has changed.
+priv fn draw_welcome() needs { UI, DisplayAPI, LightIO } {
+    let local = quartz_local()
+    let view = welcome_page(welcome_state())
+    let size = UI.bounds(view)
+    let window = quartz_get(local, c"BDWelcome")
+    let old = if window.raw != 0 { UI.bounds(window) } else { size }
+    if window.raw == 0 {
+        // Titled, with the page drawn under a clear title bar.
+        let .Some(made) = UI.panel(UI.alloc(UI.window_class()), move size, 32769, 2, false) else { return }
+        window = UI.auto(made)
+        UI.release_on_close(window, false)
+        UI.title(window, ns("Welcome to BloodierDisplay"))
+        UI.title_shown(window, 1) // NSWindowTitleHidden
+        UI.clear_bar(window, true)
+        UI.drag_anywhere(window, true)
+        UI.identifier(window, ns("bd.welcome"))
+        DisplayAPI.set(local, window, quartz_key(c"BDWelcome"))
+        UI.set_page(window, view)
+        UI.origin(window, recovery_origin(pointer_area(), size))
+        return
+    }
+    UI.set_size(window, Point { x: size.width, y: size.height })
+    UI.set_page(window, view)
+    UI.origin(window, Point { x: old.x, y: old.y + old.height - UI.bounds(window).height })
+}
+
+priv fn close_welcome() needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let window = quartz_get(local, c"BDWelcome")
+    if window.raw != 0 { UI.hide(window, .None) }
+    for key in [c"BDWelcome", c"BDWelcomeKeys", c"BDWelcomeLogin"] { DisplayAPI.remove(local, quartz_key(key)) }
+}
+
+priv fn finish_welcome() needs { UI, DisplayAPI, LightAPI, KeyboardAPI, ShortcutIO } {
+    let local = quartz_local()
+    if quartz_get(local, c"BDWelcome").raw == 0 { return }
+    let keys: u64 = if UI.value(quartz_get(local, c"BDWelcomeKeys")) != 0 { 1 } else { 0 }
+    let login = UI.value(quartz_get(local, c"BDWelcomeLogin")) != 0
+    close_welcome()
+    let _ = store_setting(WELCOMED, "1")
+    if key_choice(MEDIA_KEYS) != keys { change_media(keys) }
+    if (login_state() == 1) != login { change_login(login) }
+}
+
+// One way in for the first launch and for opening the app again.
+@c_fn("bloodier_open")
+pub fn open_app(_owner: u64, _cmd: u64, _sender: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights } {
+            let local = quartz_local()
+            if busy() || quartz_get(local, c"BDTracking").raw != 0 { return }
+            if setting(WELCOMED).is_empty() {
+                draw_welcome()
+                let window = quartz_get(local, c"BDWelcome")
+                if window.raw == 0 { return }
+                // The user just opened the app. A plain request is refused here.
+                UI.insist(app(), true)
+                UI.front(window)
+                UI.focus(window, .None)
+                return
+            }
+            let menu = quartz_get(local, c"BDMenu")
+            let area = pointer_area()
+            if menu.raw == 0 || area.width == 0.0 { return }
+            let _ = UI.popup(menu, .None, move Point { x: area.x + area.width / 2.0 - 150.0, y: area.y + area.height * 0.8 }, .None)
+        }
+    }
+}
+
+// Answer macOS first. The menu keeps its own event loop until it closes.
+@c_fn("bloodier_reopen")
+pub fn reopen_app(owner: u64, _cmd: u64, _app: u64, _visible: u8) -> u8 {
+    provide { UI, DisplayAPI } {
+        if !busy() { UI.later(QuartzRef { raw: owner }, UI.sel(c"openApp:"), .None, 0.0) }
+        0
+    }
+}
+
+priv fn reset_settings() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    UI.message(alert, ns("Reset all BloodierDisplay settings?"))
+    UI.info(alert, ns("This clears favourites, shortcuts, sleep rules and the login item, then shows the welcome window again. Display modes, arrangement and brightness stay as they are."))
+    let _ = UI.add_button(alert, ns("Cancel"))
+    let _ = UI.add_button(alert, ns("Reset"))
+    if visible_dialog(alert) != 1001 { return }
+    stop_shortcuts()
+    stop_media()
+    if login_state() == 1 { change_login(false) }
+    // A keyboard that kept the redirection must still be put right later.
+    let mark = setting(REDIRECTED)
+    let domain = quartz_key(c"local.bloodierdisplay.app")
+    UI.forget(UI.defaults(UI.defaults_class()), domain)
+    let _ = UI.sync(domain)
+    if !mark.is_empty() { let _ = store_setting(REDIRECTED, mark) }
+    refresh_sleep()
+    close_welcome()
+    UI.later(controller(), UI.sel(c"openApp:"), .None, 0.1)
+}
+
+priv fn app_rows(mut rows: Vec<Row>, login: i64) {
+    rows.push(Row { depth: 0, title: "App Options", kind: "group" })
+    let item = button_row(1, "Open at Login", Button { op: LOGIN, value: if login == 1 { 0 } else { 1 } })
+    item.selected = login == 1
+    if login == 2 { item.detail = "Waiting for approval in System Settings." }
+    rows.push(move item)
+    rows.push(button_row(1, "Reset All Settings…", Button { op: RESET }))
+}

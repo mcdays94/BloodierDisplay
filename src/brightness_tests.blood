@@ -1,0 +1,274 @@
+namespace bloodier
+
+priv fn test_panel() -> Panel {
+    Panel { id: 7, main: true, built_in: false, active: true, mirrored: false }
+}
+
+// Fake a monitor whose native luminance range is 0...300. Fixed packets
+// keep the tests independent of the encoder and checksum under test.
+priv layer Lamps(move apple: i32, move shade: i32, move bus: bool): LightIO needs { std.sys.Stdio } {
+    fn native_level(display: u64, percent: i32) -> i32 {
+        if percent == -1 { return apple }
+        std.sys.Stdio.eprintln("native $display $percent")
+        percent
+    }
+    fn overlay(display: u64, percent: i32) -> i32 {
+        if percent == -1 { return shade }
+        std.sys.Stdio.eprintln("overlay $display $percent")
+        percent
+    }
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool {
+        if request.len() == 6 {
+            std.sys.Stdio.eprintln("set $display ${request[3]} ${request[4]} ${request[5]}")
+            return bus && request[0] == 132 && request[1] == 3 && request[2] == 16 &&
+                   reply.len() == 0
+        }
+        std.sys.Stdio.eprintln("probe $display")
+        if !bus || request.len() != 4 || request[0] != 130 || request[1] != 1 ||
+           request[2] != 16 || request[3] != 253 || reply.len() != 11 { return false }
+        let response: Vec<u8> = [110, 136, 2, 0, 16, 0, 1, 44, 1, 14, 134]
+        for i in 0..11 { reply[i] = response[i] }
+        true
+    }
+}
+
+test "brightness commands fail closed on invalid values and misspelled flags" {
+    assert parse(["brightness", "7"]) is .Light { wanted: .None, .. }
+    assert parse(["brightness", "7", "--json"]) is .Light { json: true, .. }
+    assert parse(["dim", "7", "60", "--dry-run"]) is .Light { method: 3, dry: true, .. }
+    assert parse(["brightness", "7", "101"]) == Command.Invalid
+    assert parse(["brightness", "7", "-1"]) == Command.Invalid
+    assert parse(["brightness", "7", "50", "--dryrun"]) == Command.Invalid
+    assert parse(["brightness", "7", "50", "--json"]) == Command.Invalid
+    assert parse(["brightness"]) == Command.Invalid
+}
+
+test "real zero differs from hardware unavailable" {
+    provide { std.sys.Stdio.Capture, Lamps(0, 100, true) } {
+        let level = brightness_for(test_panel()).get()?
+        assert level.method == "native" && level.percent == 0
+        assert adjust(7, level, 63, true) == 63
+        assert adjust(7, level, 0, false) == 0
+        assert adjust(7, level, 101, false) == -3
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert move_slider(7, 1, test_panel(), 63) == 63
+        assert std.sys.Stdio.Capture.stderr_text()? == "native 7 63\n"
+    }
+}
+
+test "DDC handles two-byte limits and reads the monitor after setting" {
+    provide { std.sys.Stdio.Capture, Lamps(-1, 100, true) } {
+        let level = brightness_for(test_panel()).get()?
+        assert level.method == "ddc" && level.percent == 90 && level.raw_max == 300
+        let current = Brightness { method: "ddc", raw_max: 300, percent: 45 }
+        assert adjust(7, current, 90, false) == 90
+        assert std.sys.Stdio.Capture.stderr_text()? == "probe 7\nset 7 1 14 167\nprobe 7\n"
+    }
+}
+
+// Another app collects the first replies, and the monitor has nothing left.
+priv layer Crowd(move lost: u64, move late: bool): LightIO needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn native_level(display: u64, percent: i32) -> i32 { -1 }
+    fn overlay(display: u64, percent: i32) -> i32 { 100 }
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool {
+        std.sys.Stdio.eprintln("${request[0]} ${request[3]}")
+        if request.len() == 6 { return true }
+        let asked = (std.sys.Stdio.Capture.stderr_text() ?? "").split("\n").len() - 1
+        let answer: Vec<u8> = [110, 136, 2, 0, 16, 0, 0, 100, 0, 75, 139]
+        let empty: Vec<u8> = [110, 128, 190, 110, 128, 190, 110, 128, 190, 110, 128]
+        for i in 0..11 {
+            reply[i] = if asked > lost { answer[i] } else if !late { empty[i] } else if i == 0 { 0 } else { empty[i - 1] }
+        }
+        true
+    }
+}
+
+test "a monitor busy with another app is asked again, not replaced by a dimmer" {
+    for late in [false, true] {
+        provide { std.sys.Stdio.Capture, Crowd(3, late) } {
+            let level = brightness_for(test_panel()).get()?
+            assert level.method == "ddc" && level.percent == 75
+            // Both request checksums take turns.
+            assert std.sys.Stdio.Capture.stderr_text()? == "130 253\n130 172\n130 253\n130 172\n"
+        }
+    }
+}
+
+// A monitor at 75 of 100 that drops the first changes it is sent.
+priv layer Deaf(move dropped: u64): LightIO needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn native_level(display: u64, percent: i32) -> i32 { -1 }
+    fn overlay(display: u64, percent: i32) -> i32 { 100 }
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool {
+        if request.len() == 6 { std.sys.Stdio.eprintln("set ${request[4]}"); return true }
+        let sent = (std.sys.Stdio.Capture.stderr_text() ?? "").split("\n").len() - 1
+        let level = if sent > dropped { 40u8 } else { 75u8 }
+        let answer: Vec<u8> = [110, 136, 2, 0, 16, 0, 0, 100, 0, level]
+        answer.push(check_byte(0x50, answer))
+        for i in 0..11 { reply[i] = answer[i] }
+        true
+    }
+}
+
+test "a change the monitor dropped is sent again, at most twice" {
+    let now = Brightness { method: "ddc", percent: 75 }
+    provide { std.sys.Stdio.Capture, Deaf(0) } {
+        assert adjust(7, now, 40, false) == 40
+        assert std.sys.Stdio.Capture.stderr_text()? == "set 40\n"
+    }
+    provide { std.sys.Stdio.Capture, Deaf(2) } {
+        assert adjust(7, now, 40, false) == 40
+        assert std.sys.Stdio.Capture.stderr_text()? == "set 40\nset 40\nset 40\n"
+    }
+    provide { std.sys.Stdio.Capture, Deaf(3) } {
+        assert adjust(7, now, 40, false) == -1
+        assert std.sys.Stdio.Capture.stderr_text()? == "set 40\nset 40\nset 40\n"
+    }
+}
+
+test "a monitor that never has an answer is given up on after six reads" {
+    provide { std.sys.Stdio.Capture, Crowd(99, false) } {
+        assert brightness_for(test_panel()).get()?.method == "software"
+        assert std.sys.Stdio.Capture.stderr_text()?.split("\n").len() == 7
+    }
+}
+
+// Another app keeps asking for the volume, and its answers reach this one.
+priv layer Chatter(move others: u64, move code: u8, move result: u8): LightIO needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn native_level(display: u64, percent: i32) -> i32 { -1 }
+    fn overlay(display: u64, percent: i32) -> i32 { 100 }
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool {
+        std.sys.Stdio.eprintln("ask")
+        let asked = (std.sys.Stdio.Capture.stderr_text() ?? "").split("\n").len() - 1
+        let mine = asked > others
+        let answer: Vec<u8> = [110, 136, 2, if mine { result } else { 0 }, if mine { request[2] } else { code }, 0, 0, 100, 0, if mine { 75 } else { 33 }]
+        answer.push(check_byte(0x50, answer))
+        for i in 0..11 { reply[i] = answer[i] }
+        true
+    }
+}
+
+test "another control's answer is never taken for this one" {
+    provide { std.sys.Stdio.Capture, Chatter(4, 0x62, 0) } {
+        assert brightness_for(test_panel()).get()?.percent == 75
+        assert std.sys.Stdio.Capture.stderr_text()? == "ask\nask\nask\nask\nask\n"
+    }
+    provide { std.sys.Stdio.Capture, Chatter(4, 0x10, 0) } { assert read_level(7, CONTRAST_CODE).get()?.percent == 75 }
+    // The monitor says it has no such control. Believe it the first time.
+    provide { std.sys.Stdio.Capture, Chatter(0, 0x62, 1) } {
+        assert read_level(7, CONTRAST_CODE) is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "ask\n"
+    }
+}
+
+test "a display that returns only noise is asked twice" {
+    for byte in [0u8, 255] {
+        provide { std.sys.Stdio.Capture, Hum(byte) } {
+            assert brightness_for(test_panel()).get()?.method == "software"
+            assert std.sys.Stdio.Capture.stderr_text()? == "ask\nask\n"
+        }
+    }
+}
+
+priv layer Hum(move byte: u8): LightIO needs { std.sys.Stdio } {
+    fn native_level(display: u64, percent: i32) -> i32 { -1 }
+    fn overlay(display: u64, percent: i32) -> i32 { 100 }
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool {
+        std.sys.Stdio.eprintln("ask")
+        for i in 0..reply.len() { reply[i] = byte }
+        true
+    }
+}
+
+test "a successful bus write with stale readback is not a successful adjustment" {
+    provide { std.sys.Stdio.Capture, Lamps(-1, 100, true) } {
+        let level = brightness_for(test_panel()).get()?
+        assert adjust(7, level, 75, false) == -1
+        let once = "set 7 0 225 73\nprobe 7\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "probe 7\n$once$once$once"
+    }
+}
+
+priv fn luminance(reply: [u8]) -> Option<Brightness> { as_level(decode_vcp(reply, BRIGHTNESS_CODE)?, BRIGHTNESS_CODE) }
+
+test "DDC drops malformed checksums, unrelated VCP replies and invalid ranges" {
+    let packet: Vec<u8> = [110, 136, 2, 0, 16, 0, 1, 44, 0, 225, 104]
+    assert luminance(packet).get()?.percent == 75
+    assert !luminance(packet[..10]).is_some()
+    packet[10] = 0
+    assert !luminance(packet).is_some()
+    packet[4] = 18
+    packet[10] = 106
+    assert !luminance(packet).is_some()
+    packet[4] = 16
+    packet[6] = 0
+    packet[10] = 105
+    assert !luminance(packet).is_some()
+    packet[7] = 0
+    packet[8] = 0
+    packet[9] = 0
+    packet[10] = check_byte(0x50, packet[..10])
+    assert !luminance(packet).is_some()
+}
+
+test "hardware loss does not switch a hardware slider over to a dimmer" {
+    provide { std.sys.Stdio.Capture, Lamps(-1, 100, false) } {
+        assert move_slider(7, 2, test_panel(), 60) == -1
+        let ddc = Brightness { method: "ddc", raw_max: 300, percent: 50 }
+        assert adjust(7, ddc, 75, false) == -1
+        assert std.sys.Stdio.Capture.stderr_text()? == "probe 7\nset 7 0 225 73\n"
+    }
+}
+
+test "unreachable DDC falls back to software with a visible floor" {
+    provide { std.sys.Stdio.Capture, Lamps(-1, 100, false) } {
+        let level = brightness_for(test_panel()).get()?
+        assert level.method == "software" && level.percent == 100
+        assert adjust(7, level, 9, false) == -3
+        assert adjust(7, level, 10, true) == 10
+        assert adjust(7, level, 10, false) == 10
+        assert std.sys.Stdio.Capture.stderr_text()? == "probe 7\noverlay 7 10\n"
+    }
+}
+
+test "Option offers independent dimming even on an Apple backlight" {
+    provide { std.sys.Stdio.Capture, Lamps(57, 100, true) } {
+        assert read_light(test_panel(), true).get()?.method == "software"
+        assert move_slider(7, 3, test_panel(), 30) == 30
+        assert std.sys.Stdio.Capture.stderr_text()? == "overlay 7 30\n"
+    }
+}
+
+test "recovering hardware cannot hide an active overlay" {
+    provide { std.sys.Stdio.Capture, Lamps(57, 25, true) } {
+        let level = brightness_for(test_panel()).get()?
+        assert level.percent == 25 && level.method == "software"
+        assert adjust(7, level, 100, false) == 100
+        assert std.sys.Stdio.Capture.stderr_text()? == "overlay 7 100\n"
+    }
+}
+
+test "a stale ID, mirror, inactive or built-in screen never reaches the DDC bus" {
+    provide { std.sys.Stdio.Capture, Lamps(-1, 100, true) } {
+        let panel = test_panel()
+        assert move_slider(9, 2, panel, 45) == -1
+        panel.mirrored = true
+        assert !brightness_for(panel).is_some()
+        panel.mirrored = false
+        panel.active = false
+        assert !brightness_for(panel).is_some()
+        panel.active = true
+        panel.built_in = true
+        assert brightness_for(panel).get()?.method == "software"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a display slider has its own display ID and leaves mode rows intact" {
+    let screen = fixture()
+    screen.display.brightness = .Some(Brightness { method: "native", percent: 57 })
+    let rows: Vec<Row> = []
+    add_display(mut rows, screen)
+    assert rows[2].kind == "brightness" && rows[2].display == 7
+    assert rows[2].brightness.clone().get()?.percent == 57
+    assert rows[3].title == "Resolution"
+}

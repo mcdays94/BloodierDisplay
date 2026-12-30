@@ -1,0 +1,222 @@
+namespace bloodier
+
+priv fn mode_fixture(id: u64, hz: u64) -> Mode {
+    Mode { id, width: 1440, height: 900, pixel_width: 2880, pixel_height: 1800,
+           millihertz: hz, usable: true, hidpi: true }
+}
+
+priv fn fixture() -> Screen {
+    let current = mode_fixture(11, 120000)
+    let other = mode_fixture(12, 59940)
+    let low = Mode { id: 13, hidpi: false, pixel_width: 1440, pixel_height: 900, ..other }
+    Screen {
+        display: Display { id: 7, name: "Panel", main: true, built_in: false,
+                           active: true, mirrored: false, current },
+        modes: [current, other, low],
+    }
+}
+
+test "Quartz rates retain up to three decimals and do not invent a rate for zero" {
+    assert frequency(0) == "System rate"
+    assert frequency(60000) == "60 Hz"
+    assert frequency(59500) == "59.5 Hz"
+    assert frequency(59940) == "59.94 Hz"
+    assert frequency(23976) == "23.976 Hz"
+    assert frequency(60001) == "60.001 Hz"
+}
+
+test "menu isolates duplicate logical sizes with different pixel densities" {
+    let s = fixture()
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    assert rows.len() == 12
+    assert rows[0].kind == "header" && rows[0].title == "Panel · Main"
+    assert rows[1].title == "1440 × 900 HiDPI · 120 Hz"
+    assert rows[2].title == "Resolution" && rows[2].display == 7
+    assert rows[3].kind == "header" && rows[3].title == "HiDPI" && rows[3].depth == 1
+    assert rows[4].kind == "group" && rows[4].selected
+    assert rows[4].title == "1440 × 900 HiDPI"
+    assert rows[5].mode == 11 && rows[5].selected
+    assert rows[6].mode == 12 && !rows[6].selected
+    assert rows[7].kind == "header" && rows[7].title == "Standard"
+    assert rows[8].mode == 13 && rows[8].depth == 1
+    assert rows[9].title == "Refresh Rate"
+    assert rows[10].mode == 11 && rows[11].mode == 12
+}
+
+test "one kind of density needs no section titles" {
+    let s = fixture()
+    let last = s.modes.pop()?
+    assert last.id == 13
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    let headers = [row.title.clone() for row in rows if row.kind == "header"]
+    assert headers.len() == 1 && headers[0] == "Panel · Main"
+}
+
+test "identical timings are told apart by mode, not by a display-style number" {
+    let s = fixture()
+    s.modes.push(mode_fixture(15, 120000))
+    s.modes.sort_by { a, b => mode_order(a, b) }
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    let titles = [row.title.clone() for row in rows if row.mode == 15]
+    assert titles.len() == 2
+    for title in titles { assert title == "120 Hz · mode 15" }
+}
+
+test "menu omits ambiguous IDs and modes not suitable for desktop use" {
+    let s = fixture()
+    s.modes.push(mode_fixture(12, 50000))
+    s.modes.push(Mode { id: 14, usable: false, ..s.display.current })
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    assert rows.len() == 7
+    assert rows[4].mode == 11 && rows[6].mode == 13
+    for row in rows { assert row.mode != 12 && row.mode != 14 }
+    assert !lookup(s.modes, 12).is_some()
+}
+
+test "mirrors do not advertise a single-display change" {
+    let s = fixture()
+    s.display.mirrored = true
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    assert rows.len() == 3
+    assert rows[0].kind == "header" && rows[0].title == "Panel · Main · Mirrored"
+    assert rows[1].kind == "label"
+    assert rows[2].kind == "label" && rows[2].detail == "Mirrored displays share one mode."
+    for row in rows { assert row_action(row).button.op == 0 }
+}
+
+test "an inactive screen says so once and keeps no stale mode or action" {
+    let s = fixture()
+    s.display.active = false
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    assert rows.len() == 2 && rows[1].title == "Display inactive"
+    s.display.active = true
+    s.display.current = QUARTZ_NO_MODE
+    rows.clear()
+    add_display(mut rows, s)
+    assert rows.len() == 2 && rows[1].title == "Mode unavailable"
+}
+
+test "only explicit commands with exact arguments can write" {
+    assert parse([]) == Command.App
+    assert parse(["menu", "--json"]) == Command.Menu
+    assert parse(["set", "7", "12", "--dry-run"]) == Command.Set { display: 7, mode: 12, dry_run: true }
+    assert parse(["set", "7", "12"]) == Command.Set { display: 7, mode: 12, dry_run: false }
+    assert parse(["set", "7", "12", "--dryrun"]) == Command.Invalid
+    assert parse(["set", "7"]) == Command.Invalid
+    assert parse(["set", "7", "-1"]) == Command.Invalid
+    assert parse(["set", "", "12"]) == Command.Invalid
+    assert parse(["set", "4294967296", "0"]) == Command.Invalid
+    assert parse(["list", "--json", "set"]) == Command.Invalid
+}
+
+// Record every attempted write through the in-memory standard error stream.
+// There is no Mac capability in the test provider.
+priv layer Recorder(move keep: bool, move failure: u64): Driver needs { std.sys.Stdio } {
+    fn apply(display: u64, expected: Mode, target: Mode, session: bool) -> ModeWrite {
+        let phase = if session { "session" } else { "app" }
+        std.sys.Stdio.eprintln("$display ${expected.id}>${target.id} $phase")
+        if failure == 1 && expected.id == 11 { return ModeWrite { code: -1 } }
+        if failure == 2 && session { return ModeWrite { code: 1001 } }
+        if failure == 3 && target.id == 11 { return ModeWrite { code: -1 } }
+        if (failure == 4 || failure == 5) && expected.id == 11 {
+            return ModeWrite { code: -2, substitute: .Some(mode_fixture(19, 50000)) }
+        }
+        if failure == 5 { return ModeWrite { code: -1 } }
+        if failure == 6 { return ModeWrite { code: -2 } }
+        ModeWrite { code: 0 }
+    }
+
+    fn confirm(_label: str) -> bool {
+        std.sys.Stdio.eprintln("ask")
+        keep
+    }
+}
+
+test "dry runs and no-op selections never invoke the driver" {
+    provide { std.sys.Stdio.Capture, Recorder(false, 0) } {
+        let s = fixture()
+        assert switch_mode(s, 12, true).code == 0
+        assert switch_mode(s, 11, false).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "ineligible targets and offline screens cannot start a preview" {
+    provide { std.sys.Stdio.Capture, Recorder(false, 0) } {
+        let s = fixture()
+        assert switch_mode(s, 99, false).code == 1
+        s.modes.push(Mode { id: 14, usable: false, ..s.display.current })
+        assert switch_mode(s, 14, false).code == 1
+        s.display.mirrored = true
+        assert switch_mode(s, 12, false).code == 1
+        s.display.mirrored = false
+        s.display.active = false
+        assert switch_mode(s, 12, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a rejected or expired preview restores the old mode without saving it" {
+    provide { std.sys.Stdio.Capture, Recorder(false, 0) } {
+        assert switch_mode(fixture(), 12, false).code == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>11 app\n"
+    }
+}
+
+test "only an accepted preview writes the login session" {
+    provide { std.sys.Stdio.Capture, Recorder(true, 0) } {
+        assert switch_mode(fixture(), 12, false).code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>12 session\n"
+    }
+}
+
+test "a stale display aborts before confirmation" {
+    provide { std.sys.Stdio.Capture, Recorder(true, 1) } {
+        assert switch_mode(fixture(), 12, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n"
+    }
+}
+
+test "a substituted preview restores from the observed mode without prompting" {
+    provide { std.sys.Stdio.Capture, Recorder(true, 4) } {
+        let result = switch_mode(fixture(), 12, false)
+        assert result.code == 1 && result.message.contains("original mode is active")
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n7 19>11 app\n"
+    }
+}
+
+test "a change after substitution stops recovery and reports how to release the preview" {
+    provide { std.sys.Stdio.Capture, Recorder(true, 5) } {
+        let result = switch_mode(fixture(), 12, false)
+        assert result.code == 1 && result.message.contains("Quit BloodierDisplay")
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n7 19>11 app\n"
+    }
+}
+
+test "a lost display after a preview never triggers a blind rollback" {
+    provide { std.sys.Stdio.Capture, Recorder(true, 6) } {
+        assert switch_mode(fixture(), 12, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n"
+    }
+}
+
+test "session failure triggers rollback and an error" {
+    provide { std.sys.Stdio.Capture, Recorder(true, 2) } {
+        assert switch_mode(fixture(), 12, false).code == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>12 session\n7 12>11 app\n"
+    }
+}
+
+test "rollback failure never claims success" {
+    provide { std.sys.Stdio.Capture, Recorder(false, 3) } {
+        let outcome = switch_mode(fixture(), 12, false)
+        assert outcome.code == 1
+        assert outcome.message.contains("Could not restore")
+    }
+}

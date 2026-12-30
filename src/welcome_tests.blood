@@ -1,0 +1,85 @@
+namespace bloodier
+
+// These tests draw the page offscreen. None opens a window, adds a login item,
+// quits an app or clears a setting.
+
+priv fn page_fixture(move rival: str, hidden: bool, screens: u64) -> Welcome {
+    let w = Welcome { rival: move rival, hidden }
+    for i in 0..screens { w.displays.push(Found { name: "Display ${i + 1}", note: "Hardware brightness works", works: true }) }
+    move w
+}
+
+test "each display says what the app can do with it" {
+    let d = fixture().display.clone()
+    let level = Brightness { method: "ddc", percent: 50, minimum: 0, raw_max: 100 }
+    assert found(d, .Some(level.clone())).note == "Hardware brightness works" && found(d, .Some(level.clone())).works
+    level.method = "native"
+    assert found(d, .Some(level.clone())).note == "Brightness works"
+    level.method = "software"
+    assert found(d, .Some(level.clone())).note == "Software dimming works"
+    assert found(d, .None).note == "No brightness control" && !found(d, .None).works
+    d.mirrored = true
+    assert found(d, .None).note == "Mirrored"
+    d.active = false
+    assert found(d, .Some(level.clone())).note == "Inactive" && !found(d, .Some(level.clone())).works
+}
+
+test "the title promises working displays only when there are some" {
+    let w = page_fixture("", false, 2)
+    assert welcome_title(w.displays) == "Your displays are ready"
+    w.displays[0].works = false
+    assert welcome_title(w.displays) == "Your displays are ready"
+    w.displays[1].works = false
+    assert welcome_title(w.displays) == "Welcome to BloodierDisplay" && welcome_title([]) == welcome_title(w.displays)
+}
+
+test "every version of the page fits its window without overlapping controls" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        for screens in [0u64, 1, 2, 5] {
+            for rival in ["", "MonitorControl"] {
+                for hidden in [false, true] {
+                    let w = page_fixture(rival.clone(), hidden, screens)
+                    if screens > 0 { w.displays[0].name = "A Conference Room Projector With a Very Long Name" }
+                    w.keys = !hidden
+                    w.login = hidden
+                    let view = welcome_page(w)
+                    let size = UI.bounds(view)
+                    assert size.width == PAGE_WIDTH && size.height == page_height(w)
+                    let parts = UI.children(view)
+                    let lowest = size.height
+                    let buttons = 0u64
+                    for i in 0..DisplayAPI.count(parts) {
+                        let r = UI.bounds(DisplayAPI.at(parts, i))
+                        assert r.x >= 0.0 && r.x + r.width <= PAGE_WIDTH && r.y >= 0.0 && r.y + r.height <= size.height
+                        lowest = std.num.min(lowest, r.y)
+                        if !UI.is_kind(DisplayAPI.at(parts, i), UI.button_class()) { continue }
+                        buttons += 1
+                        assert get_action(DisplayAPI.at(parts, i)).button.op == WELCOME
+                    }
+                    assert lowest >= 16.0 && lowest <= 24.0
+                    assert buttons == if rival.is_empty() { 1u64 } else { 2u64 }
+                    let keys = quartz_get(quartz_local(), c"BDWelcomeKeys")
+                    let login = quartz_get(quartz_local(), c"BDWelcomeLogin")
+                    assert (UI.value(keys) != 0) == w.keys && (UI.value(login) != 0) == w.login
+                    assert UI.bounds(keys).y >= UI.bounds(login).y + UI.bounds(login).height
+                }
+            }
+        }
+        close_welcome()
+        assert quartz_get(quartz_local(), c"BDWelcomeKeys").raw == 0
+    }
+}
+
+test "app options name the login state and keep Reset behind its own row" {
+    for login in 0..4 {
+        let rows: Vec<Row> = []
+        app_rows(mut rows, login.to_i64())
+        assert rows.len() == 3 && rows[1].selected == (login == 1) && rows[1].detail.contains("approval") == (login == 2)
+        let .Some(b) = rows[1].button else { assert false; return }
+        assert b == Button { op: LOGIN, value: if login == 1 { 0 } else { 1 } }
+        assert row_identifier(rows[1]) == "bd.login" && row_identifier(rows[2]) == "bd.reset"
+        provide { UI, DisplayAPI } { assert_builds(rows) }
+    }
+}

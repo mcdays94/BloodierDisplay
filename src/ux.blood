@@ -1,0 +1,331 @@
+namespace bloodier
+
+// The menu is composed from values, so every connected, mirrored, dimmed or
+// unavailable state can be built offscreen without touching a display.
+
+priv const LEVEL: u64 = 10
+priv const DIM: u64 = 11
+
+@derive(std.Json)
+priv struct Named { id: u64, name: str, built_in: bool = false }
+
+// Names repeat across identical monitors. The CLI's ID always follows.
+priv fn screen_ref(names: [Named], id: u64) -> str {
+    for n in names {
+        if n.id == id && !n.name.is_empty() && n.name != "Display $id" { return "${n.name} #$id" }
+    }
+    "Display #$id"
+}
+
+priv fn panel_names() -> Vec<Named> needs { DisplayAPI } {
+    let names = Vec.with_capacity<Named>(platform_count())
+    for i in 0..platform_count() {
+        let d = read_display(i)
+        names.push(Named { id: d.id, name: d.name.clone(), built_in: d.built_in })
+    }
+    move names
+}
+
+priv struct PanelState {
+    screen: Screen,
+    link: MirrorInfo,
+    dimmer: Option<Brightness> = .None,
+    slots: Option<Vec<SavedMode>> = .None,
+    can_save: bool = false,
+    controls: Vec<Row> = [], // Depth 1. Appended to this display's options.
+}
+
+priv struct MenuState {
+    count: i64,
+    tiles: Vec<Tile> = [],
+    links: Vec<MirrorInfo> = [],
+    names: Vec<Named> = [],
+    panels: Vec<PanelState> = [],
+    tools: Vec<Row> = [], // Depth 0 and below. Shown above Keyboard Shortcuts.
+    keys: Vec<KeyState> = [],
+    media: u64 = 0,
+    login: i64 = 0,
+    rival: str = "",
+}
+
+priv fn panel_state(i: u64, t: Tile, link: MirrorInfo, many: bool, software_only: bool) -> PanelState
+    needs { DisplayAPI, LightIO, UI } {
+    let screen = if !t.active || t.mirrored { Screen { display: read_display(i), modes: [] } }
+                 else { read_screen(i) }
+    let panel = platform_panel(i)
+    screen.display.brightness = read_light(panel, software_only)
+    let state = PanelState { screen: move screen, link, dimmer: read_light(panel, true) }
+    if blocked_reason(state.screen.display).is_empty() {
+        let uuid = platform_identity(t.id)
+        if !uuid.is_empty() { state.slots = .Some(menu_slots(state.screen, uuid)) }
+        let current = state.screen.display.current
+        state.can_save = resolve_saved(state.screen.modes, fingerprint(current)) == .Some(current)
+    }
+    if many { state.screen.display.name.push(" · #${t.id}") }
+    move state
+}
+
+priv fn menu_state(software_only: bool) -> MenuState needs { DisplayAPI, LightIO, UI, VirtualAPI } {
+    let state = MenuState { count: platform_scan(), keys: key_states(), media: media_state(),
+                              login: login_state(), rival: rival() }
+    virtual_menu(mut state.tools)
+    sleep_menu(mut state.tools)
+    if state.count <= 0 { return move state }
+    state.tiles = desktop()
+    state.links = links()
+    state.names = panel_names()
+    for i in 0..state.tiles.len() {
+        state.panels.push(panel_state(i, state.tiles[i], state.links[i], state.tiles.len() > 1, software_only))
+    }
+    move state
+}
+
+priv fn compose(state: MenuState) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    add_screens(mut rows, state)
+    rows.push(separator_row(0))
+    for row in state.tools { rows.push(row.clone()) }
+    shortcut_rows(mut rows, state.keys, state.media, state.rival)
+    app_rows(mut rows, state.login)
+    rows.push(Row { depth: 0, title: "Quit BloodierDisplay", kind: "quit" })
+    move rows
+}
+
+priv fn add_screens(mut rows: Vec<Row>, state: MenuState) {
+    if state.count < 0 {
+        rows.push(Row { depth: 0, title: "Could not read the display configuration",
+                        detail: "Close and reopen this menu to try again." })
+        return
+    }
+    if state.count == 0 {
+        rows.push(Row { depth: 0, title: "No displays online" })
+        return
+    }
+    let editable = state.tiles.len() > 1 && valid_layout(state.tiles)
+    if state.tiles.len() > 1 {
+        if editable {
+            rows.push(Row { depth: 0, title: "Arrange Displays", kind: "canvas",
+                            layout: .Some(state.tiles.clone()), names: state.names.clone() })
+        } else {
+            rows.push(Row { depth: 0, title: "Arrangement unavailable", detail: arrangement_note(state.tiles) })
+        }
+        let visible = false
+        for t in state.tiles { if t.active && !t.mirrored { visible = true } }
+        if visible { rows.push(Row { depth: 0, title: "Identify Displays", kind: "identify" }) }
+        rows.push(separator_row(0))
+    }
+    for i in 0..state.panels.len() {
+        if i != 0 { rows.push(separator_row(0)) }
+        add_panel(mut rows, state, i, editable)
+    }
+}
+
+priv fn arrangement_note(tiles: [Tile]) -> str {
+    for t in tiles { if t.mirrored { return "Mirrored displays share one position." } }
+    for t in tiles { if !t.active { return "Wake or reconnect the inactive display." } }
+    "Check positions in System Settings, then reopen this menu."
+}
+
+priv fn add_panel(mut rows: Vec<Row>, state: MenuState, i: u64, editable: bool) {
+    let p = state.panels[i].clone()
+    let d = p.screen.display.clone()
+    add_display(mut rows, p.screen)
+    let options: Vec<Row> = []
+    if blocked_reason(d).is_empty() {
+        add_favourites(mut rows, d, p.slots, p.can_save)
+        if has_controls(d) { rows.push(Row { depth: 0, title: "Monitor Controls", kind: "monitor", display: d.id }) }
+        if state.tiles.len() > 1 {
+            options.push(button_row(1, "Identify This Display", Button { op: IDENTIFY, display: d.id }))
+        }
+        if editable {
+            let moves: Vec<Row> = []
+            named_positions(mut moves, state.tiles, state.tiles[i], state.names)
+            nest(mut options, move moves)
+        }
+        nest(mut options, mirror_rows(state.links, p.link, state.names))
+        level_rows(mut options, d, p.dimmer)
+    } else { mirrored_rows(mut rows, state, p.link) }
+    for row in p.controls { options.push(row.clone()) }
+    if options.is_empty() { return }
+    rows.push(Row { depth: 0, title: "Display Options", kind: "group", display: d.id })
+    for row in move options { rows.push(move row) }
+}
+
+priv fn nest(mut rows: Vec<Row>, move items: Vec<Row>) {
+    for item in move items {
+        item.depth += 1
+        rows.push(move item)
+    }
+}
+
+// Reuse the guarded choices. Only their wording depends on screen names.
+priv fn mirror_rows(group: [MirrorInfo], d: MirrorInfo, names: [Named]) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    add_mirrors(mut rows, group, d)
+    for row in mut rows {
+        if row.button is .Some(b) {
+            if b.value != 0 { row.title = "Show on ${screen_ref(names, b.display)}" }
+            else if b.display != d.display { row.title = "Stop Mirroring on ${screen_ref(names, b.display)}" }
+        } else if d.source != 0 { row.title = "Showing ${screen_ref(names, d.source)}" }
+        else { row.display = d.display }
+    }
+    move rows
+}
+
+// A mirror hides most controls. Put the way out at the top level.
+priv fn mirrored_rows(mut rows: Vec<Row>, state: MenuState, link: MirrorInfo) {
+    let others: Vec<Row> = []
+    for row in move mirror_rows(state.links, link, state.names) {
+        let stop = if row.button is .Some(b) { b.value == 0 } else { false }
+        if stop { row.depth = 0 }
+        if stop || link.source != 0 { rows.push(move row) } else { others.push(move row) }
+    }
+    if others.len() > 1 { for row in move others { rows.push(move row) } }
+    if !link.mirrored && link.source == 0 { return }
+    if link.restricted {
+        rows.push(Row { depth: 0, title: "Mirroring controls are off in a virtual machine" })
+    } else if link.unviewed || (link_for(state.links, link.source) is .Some(peer) && peer.unviewed) {
+        rows.push(Row { depth: 0, title: "Mirroring controls are off for this virtual screen" })
+    } else if link.fixed {
+        rows.push(Row { depth: 0, title: "macOS requires this mirror connection" })
+    }
+}
+
+// Arrow keys cannot reach a slider inside a menu item, so offer the same
+// two methods as ordinary choices. Each choice names its method exactly.
+priv fn level_rows(mut rows: Vec<Row>, d: Display, dimmer: Option<Brightness>) {
+    if d.brightness is .Some(level) {
+        if level.method != "software" {
+            rows.push(Row { depth: 1, title: "Brightness Level", kind: "group", display: d.id })
+            for value in [100u64, 75, 50, 25, 10] {
+                let item = button_row(2, "$value%", Button { op: LEVEL, display: d.id, value })
+                item.selected = level.percent == value
+                rows.push(move item)
+            }
+        }
+    }
+    let .Some(shade) = dimmer else { return }
+    rows.push(Row { depth: 1, title: "Software Dimming", kind: "group", display: d.id,
+                    selected: shade.percent < 100 })
+    for value in [100u64, 75, 50, 25, 10] {
+        let title = if value == 100 { "Off" } else { "Dim to $value%" }
+        let item = button_row(2, move title, Button { op: DIM, display: d.id, value })
+        item.selected = shade.percent == value
+        rows.push(move item)
+    }
+}
+
+// Re-read the method before writing. Hardware brightness must not turn into
+// a dimmer, and the dimmer must not touch the hardware.
+priv fn choose_level(panel: Panel, b: Button) -> i32 needs { LightIO } {
+    let method = match b.op { DIM => 3, CONTRAST => 4, _ => 0 }
+    let .Some(level) = read_method(panel, method) else { return -1 }
+    if panel.id != b.display || (level.method == "software") != (method == 3) { return -1 }
+    adjust(panel.id, level, b.value, false)
+}
+
+priv fn set_level(b: Button) needs { UI, DisplayAPI, LightIO } {
+    for i in 0..platform_count() {
+        let p = platform_panel(i)
+        if p.id != b.display { continue }
+        let actual = choose_level(p, b)
+        if actual >= 0 { let _ = toast(p.id, actual.to_u64(), match b.op { DIM => 3, CONTRAST => 4, _ => 1 }); return }
+    }
+    explain(problem_title(b.op), "The display did not accept this level. Reopen the menu to see its current value.")
+}
+
+priv fn problem_title(op: u64) -> str {
+    match op {
+        SET_MODE | USE => "The resolution was not changed",
+        POSITION => "The arrangement was not changed",
+        MIRROR => "Mirroring was not changed",
+        SAVE | CLEAR => "The favourite was not changed",
+        SHORTCUT => "The shortcut was not changed",
+        LIGHT | LEVEL | DIM => "The brightness was not changed",
+        CONTRAST => "The contrast was not changed",
+        INPUT => "The input was not changed",
+        _ => "BloodierDisplay",
+    }
+}
+
+// These outcomes can leave an app-only change in place. Quitting releases it.
+priv fn preview_stuck(result: Outcome) -> bool {
+    result.code == 1 && result.unresolved
+}
+
+priv fn action_prompt(action: MenuAction, names: [Named]) -> str {
+    let b = action.button
+    if b.op == MIRROR {
+        let target = screen_ref(names, b.display)
+        return if b.value == 0 { "Extend the desktop to $target." }
+               else { "Show ${screen_ref(names, b.value)} on $target." }
+    }
+    if b.op != POSITION { return "" }
+    let p = action.placement
+    let subject = screen_ref(names, p.display)
+    if p.side == PRIMARY { return "Make $subject the main display." }
+    let side = match p.side { LEFT => "to the left of", RIGHT => "to the right of", ABOVE => "above", _ => "below" }
+    let edge = if p.alignment == 1 { "centred" }
+        else if p.side == LEFT || p.side == RIGHT {
+            if p.alignment == 0 { "with top edges aligned" } else { "with bottom edges aligned" }
+        } else if p.alignment == 0 { "with left edges aligned" } else { "with right edges aligned" }
+    "Move $subject $side ${screen_ref(names, p.anchor)}, $edge."
+}
+
+priv fn countdown(seconds: f64) -> str {
+    let n = std.num.clamp((seconds + 0.5).to_i64(), 0, 15)
+    if n == 1 { "Reverting in 1 second" } else { "Reverting in $n seconds" }
+}
+
+priv fn arrangement_sentence(tiles: [Tile], names: [Named]) -> str {
+    let body = "Arrangement of ${tiles.len()} displays."
+    for main in tiles {
+        if !main.main { continue }
+        body.push(" ${screen_ref(names, main.id)} is the main display.")
+        for t in tiles {
+            if t.id == main.id { continue }
+            let side = if t.x >= main.x + main.width { "to the right" }
+                else if t.x + t.width <= main.x { "to the left" }
+                else if t.y + t.height <= main.y { "above" } else { "below" }
+            body.push(" ${screen_ref(names, t.id)} is $side.")
+        }
+    }
+    body.push(" Use Move Display in Display Options to change it from the keyboard.")
+    move body
+}
+
+// Scripts can address an action without depending on its wording or position.
+priv fn row_identifier(row: Row) -> str {
+    let action = row_action(row)
+    let b = action.button
+    let p = action.placement
+    match b.op {
+        0 => match row.kind {
+            "quit" => "bd.quit",
+            "canvas" => "bd.arrangement",
+            "brightness" => if row.brightness is .Some(level) && level.method == "contrast" { "bd.contrast.${row.display}" }
+                            else { "bd.brightness.${row.display}" },
+            "monitor" => "bd.controls.${row.display}",
+            "group" => "bd.group.${row.display}.${row.title}",
+            _ => "",
+        },
+        MIRROR => if b.value == 0 { "bd.unmirror.${b.display}" } else { "bd.mirror.${b.value}.${b.display}" },
+        SAVE => "bd.favourite.save.${b.display}.${b.value}",
+        USE => "bd.favourite.use.${b.display}.${b.value}",
+        CLEAR => "bd.favourite.clear.${b.display}.${b.value}",
+        SHORTCUT => "bd.shortcut.${b.value / 3}.${b.value % 3}",
+        SET_MODE => "bd.mode.${b.display}.${b.value}",
+        POSITION => if p.side == PRIMARY { "bd.main.${p.display}" }
+                    else { "bd.move.${p.display}.${p.side}.${p.anchor}.${p.alignment}" },
+        IDENTIFY => "bd.identify.${b.display}",
+        SLEEP_RULE => "bd.sleep.${b.display}.${b.value}",
+        VIRTUAL_SCREEN => "bd.virtual.${b.value}",
+        LEVEL => "bd.level.${b.display}.${b.value}",
+        DIM => "bd.dim.${b.display}.${b.value}",
+        CONTRAST => "bd.contrast.${b.display}.${b.value}",
+        INPUT => "bd.input.${b.display}.${b.value}",
+        LOGIN => "bd.login",
+        RESET => "bd.reset",
+        _ => "bd.action.${b.op}.${b.display}.${b.value}",
+    }
+}

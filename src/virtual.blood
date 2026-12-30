@@ -1,0 +1,308 @@
+namespace bloodier
+
+// Keep the virtual desktop process-local. No driver, background helper
+// or saved system override. Releasing the last reference disconnects it.
+priv const VIRTUAL_SCREEN: u64 = 31
+priv const VIRTUAL_VENDOR: u32 = 0x4244
+
+priv fn virtual_product(vendor: u32, model: u32, serial: u32) -> bool {
+    vendor == VIRTUAL_VENDOR && model == 1 && serial == 1
+}
+
+priv fn virtual_id(d: u32) -> bool needs { DisplayAPI } {
+    d != 0 && virtual_product(DisplayAPI.vendor(d), DisplayAPI.model(d), DisplayAPI.serial(d))
+}
+
+@derive(Copy, Eq)
+priv struct VirtualSpec {
+    width: u64,
+    height: u64,
+    hz: u64,
+    scale: u64,
+}
+
+priv fn virtual_spec(text: str) -> Option<VirtualSpec> {
+    if text.is_empty() || text.len() > 32 { return .None }
+    let tokens = text.trim().split(" ")
+    if tokens.len() > 2 || tokens.is_empty() { return .None }
+    let scale = if tokens.len() == 1 { 1u64 } else if tokens[1] == "2x" { 2u64 } else { return .None }
+    let pair = tokens[0].split("@")
+    if pair.len() != 2 { return .None }
+    let bounds = pair[0].split("x")
+    if bounds.len() != 2 { return .None }
+    let .Some(w) = number(bounds[0]) else { return .None }
+    let .Some(h) = number(bounds[1]) else { return .None }
+    let .Some(hz) = number(pair[1]) else { return .None }
+    if w < 480 || h < 480 || hz < 24 || hz > 120 || w * scale > 4096 ||
+       h * scale > 4096 || w * h * scale * scale > 8847360 { return .None }
+    .Some(VirtualSpec { width: w, height: h, hz, scale })
+}
+
+priv fn virtual_modes(text: str) -> Option<Vec<VirtualSpec>> {
+    if text.is_empty() || text.len() > 256 { return .None }
+    let specs: Vec<VirtualSpec> = []
+    for token in text.split(",") {
+        let .Some(s) = virtual_spec(token) else { return .None }
+        if !specs.is_empty() {
+            let first = specs[0]
+            if first.scale != s.scale || s.width > first.width || s.height > first.height { return .None }
+        }
+        if specs.contains(s) { continue }
+        if specs.len() == 8 { return .None }
+        specs.push(s)
+    }
+    if specs.is_empty() { return .None }
+    .Some(move specs)
+}
+
+priv extern service VirtualAPI {
+    fn primary() -> u32 = "CGMainDisplayID"
+    @objc("instancesRespondToSelector:") fn supports(cls: QuartzRef, sel: u64) -> bool
+    @objc("setName:") fn name(d: QuartzRef, name: QuartzRef)
+    @objc("setVendorID:") fn vendor(d: QuartzRef, id: u32)
+    @objc("setProductID:") fn product(d: QuartzRef, id: u32)
+    @objc("setSerialNum:") fn serial(d: QuartzRef, n: u32)
+    @objc("setSerialNumber:") fn serial_number(d: QuartzRef, n: u32)
+    @objc("setMaxPixelsWide:") fn width(d: QuartzRef, pixels: u32)
+    @objc("setMaxPixelsHigh:") fn height(d: QuartzRef, pixels: u32)
+    @objc("setSizeInMillimeters:") fn size(d: QuartzRef, move mm: Point)
+    @objc("setWhitePoint:") fn white(d: QuartzRef, move xy: Point)
+    @objc("setRedPrimary:") fn red(d: QuartzRef, move xy: Point)
+    @objc("setGreenPrimary:") fn green(d: QuartzRef, move xy: Point)
+    @objc("setBluePrimary:") fn blue(d: QuartzRef, move xy: Point)
+    @objc("initWithDescriptor:") fn init(obj: QuartzRef, descriptor: QuartzRef) -> Option<QuartzRef>
+    @objc("initWithWidth:height:refreshRate:") fn timing(obj: QuartzRef, w: u32, h: u32, hz: f64) -> Option<QuartzRef>
+    @objc("setHiDPI:") fn retina(config: QuartzRef, hidpi: u32)
+    @objc("setModes:") fn modes(config: QuartzRef, array: QuartzRef)
+    @objc("applySettings:") fn apply(screen: QuartzRef, config: QuartzRef) -> bool
+    @objc("displayID") fn id(screen: QuartzRef) -> u32
+    @objc("setAccessoryView:") fn accessory(alert: QuartzRef, view: QuartzRef)
+    @objc("stringValue") fn value(field: QuartzRef) -> QuartzRef
+}
+
+priv fn virtual_available() -> bool needs { UI, VirtualAPI } {
+    let screen = QuartzRef { raw: UI.find(c"CGVirtualDisplay") }
+    let mode = QuartzRef { raw: UI.find(c"CGVirtualDisplayMode") }
+    let descriptor = QuartzRef { raw: UI.find(c"CGVirtualDisplayDescriptor") }
+    let settings = QuartzRef { raw: UI.find(c"CGVirtualDisplaySettings") }
+    if screen.raw == 0 || mode.raw == 0 || descriptor.raw == 0 || settings.raw == 0 { return false }
+    VirtualAPI.supports(screen, UI.sel(c"initWithDescriptor:")) &&
+        VirtualAPI.supports(screen, UI.sel(c"applySettings:")) &&
+        VirtualAPI.supports(screen, UI.sel(c"displayID")) &&
+        VirtualAPI.supports(mode, UI.sel(c"initWithWidth:height:refreshRate:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setName:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setVendorID:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setProductID:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setSerialNum:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setSerialNumber:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setMaxPixelsWide:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setMaxPixelsHigh:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setSizeInMillimeters:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setWhitePoint:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setRedPrimary:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setGreenPrimary:")) &&
+        VirtualAPI.supports(descriptor, UI.sel(c"setBluePrimary:")) &&
+        VirtualAPI.supports(settings, UI.sel(c"setModes:")) &&
+        VirtualAPI.supports(settings, UI.sel(c"setHiDPI:"))
+}
+
+priv fn preferred_virtual_mode(modes: Vec<Mode>, spec: VirtualSpec) -> Option<Mode> {
+    let query = TimingQuery { width: spec.width, height: spec.height, rate: .Some(spec.hz * 1000), scale: spec.scale }
+    let .Some(id) = exact_mode(modes, query) else { return .None }
+    lookup(modes, id)
+}
+
+@derive(Copy, Eq)
+priv enum VirtualCheck { Ready, Pending, Primary, Mirrored, Failed }
+
+priv fn connection_state(previous: u32, current: u32, id: u32, mirrored: bool, active: bool) -> VirtualCheck {
+    if previous == 0 || current != previous || current == id { return .Primary }
+    if mirrored { return .Mirrored }
+    if id == 0 || !active { return .Pending }
+    .Ready
+}
+
+priv fn retry_connection(result: VirtualCheck, attempt: u64) -> bool {
+    result == .Pending && attempt < 6
+}
+
+priv fn virtual_state(primary: u32, d: u32) -> VirtualCheck needs { DisplayAPI, VirtualAPI } {
+    let online = d != 0 && DisplayAPI.online(d) != 0
+    connection_state(primary, VirtualAPI.primary(), d, online && DisplayAPI.mirrored(d) != 0,
+                     online && DisplayAPI.active(d) != 0 && virtual_id(d))
+}
+
+// macOS can reuse the previous desktop's size even though the new
+// descriptor lists a different first timing. Only configure our own new
+// desktop, never another display, and disconnect it on any uncertainty.
+priv fn select_virtual_mode(screen: QuartzRef, spec: VirtualSpec, primary: u32) -> VirtualCheck
+    needs { DisplayAPI, VirtualAPI } {
+    let d = VirtualAPI.id(screen)
+    let start = virtual_state(primary, d)
+    if start != .Ready { return start }
+    let id = d.to_u64()
+    if platform_scan() <= 0 || !platform_valid(id) { return .Pending }
+    let .Some(panel) = find_display(id) else { return .Pending }
+    let .Some(target) = preferred_virtual_mode(panel.modes, spec) else { return .Pending }
+    let actual = panel.display.current
+    if actual.width == 0 || actual.height == 0 { return .Pending }
+    if d != VirtualAPI.id(screen) { return .Failed }
+    let before = virtual_state(primary, d)
+    if before != .Ready { return before }
+    if quartz_same_mode(actual, target) { return if actual.usable { .Ready } else { .Failed } }
+    if platform_change(id, actual, target, false).code != 0 { return .Failed }
+    // Never submit a second write when verification fails after the first.
+    let after = virtual_state(primary, d)
+    if after == .Pending || d != VirtualAPI.id(screen) { return .Failed }
+    after
+}
+
+priv fn attach_virtual(specs: Vec<VirtualSpec>) -> bool needs { UI, DisplayAPI, VirtualAPI } {
+    if specs.is_empty() { return false }
+    let spec = specs[0]
+    if !virtual_available() || quartz_get(quartz_local(), c"BDVirtual").raw != 0 { return false }
+    let desc = UI.create(QuartzRef { raw: UI.find(c"CGVirtualDisplayDescriptor") })
+    defer UI.release(desc)
+    VirtualAPI.name(desc, ns("BloodierDisplay Virtual"))
+    VirtualAPI.vendor(desc, VIRTUAL_VENDOR)
+    VirtualAPI.product(desc, 1)
+    VirtualAPI.serial(desc, 1)
+    VirtualAPI.serial_number(desc, 1)
+    VirtualAPI.width(desc, (spec.width * spec.scale).to_u32())
+    VirtualAPI.height(desc, (spec.height * spec.scale).to_u32())
+    VirtualAPI.size(desc, move Point { x: spec.width.to_f64() * 0.254, y: spec.height.to_f64() * 0.254 })
+    VirtualAPI.white(desc, move Point { x: 0.3127, y: 0.3290 })
+    VirtualAPI.red(desc, move Point { x: 0.64, y: 0.33 })
+    VirtualAPI.green(desc, move Point { x: 0.30, y: 0.60 })
+    VirtualAPI.blue(desc, move Point { x: 0.15, y: 0.06 })
+    let cls = QuartzRef { raw: UI.find(c"CGVirtualDisplayMode") }
+    let settings = UI.create(QuartzRef { raw: UI.find(c"CGVirtualDisplaySettings") })
+    defer UI.release(settings)
+    let modes = DisplayAPI.array(DisplayAPI.array_class())
+    for s in specs {
+        let .Some(mode) = VirtualAPI.timing(UI.alloc(cls), s.width.to_u32(), s.height.to_u32(),
+                                            s.hz.to_f64()) else { return false }
+        DisplayAPI.append(modes, mode)
+        UI.release(mode)
+    }
+    VirtualAPI.retina(settings, if spec.scale == 2 { 1 } else { 0 })
+    VirtualAPI.modes(settings, modes)
+    let obj = UI.alloc(QuartzRef { raw: UI.find(c"CGVirtualDisplay") })
+    let .Some(screen) = VirtualAPI.init(obj, desc) else { return false }
+    defer UI.release(screen)
+    if !VirtualAPI.apply(screen, settings) || VirtualAPI.id(screen) == 0 { return false }
+    DisplayAPI.set(quartz_local(), screen, quartz_key(c"BDVirtual"))
+    true
+}
+
+priv fn detach_virtual() needs { DisplayAPI } {
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDConnecting"))
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDVirtual"))
+}
+
+// WindowServer can need more than one run-loop turn to publish the modes.
+// The request object identifies this connection even if the spec is reused.
+priv fn schedule_check(request: QuartzRef, attempt: u64) needs { UI, DisplayAPI } {
+    DisplayAPI.set(request, UI.number(DisplayAPI.number_class(), attempt), quartz_key(c"attempt"))
+    let timer = UI.timer(UI.timer_class(), 0.35, controller(), UI.sel(c"verifyVirtual:"), .Some(request), false)
+    let main_loop = UI.run_loop(UI.loop_class())
+    UI.add_timer(main_loop, timer, global_string(UI.default_mode()))
+    UI.add_timer(main_loop, timer, global_string(UI.tracking_mode()))
+}
+
+@c_fn("bloodier_connected")
+pub fn virtual_connected(_owner: u64, _cmd: u64, timer: u64) {
+    provide { UI, DisplayAPI, VirtualAPI } {
+        let local = quartz_local()
+        let request = quartz_get(local, c"BDConnecting")
+        let .Some(sender) = UI.user_info(QuartzRef { raw: timer }) else { return }
+        if request.raw == 0 || request.raw != sender.raw { return }
+        let text = quartz_text(quartz_get(request, c"text"))
+        let primary = DisplayAPI.uint(quartz_get(request, c"primary"))
+        let attempt = UI.uint(quartz_get(request, c"attempt"))
+        let screen = quartz_get(local, c"BDVirtual")
+        let result = if screen.raw != 0 && virtual_modes(text) is .Some(specs) {
+            select_virtual_mode(screen, specs[0], primary)
+        } else { VirtualCheck.Failed }
+        if retry_connection(result, attempt) {
+            schedule_check(request, attempt + 1)
+            return
+        }
+        defer finish_action()
+        let menu = quartz_get(local, c"BDTracking")
+        if menu.raw != 0 { UI.cancel(menu) }
+        DisplayAPI.remove(local, quartz_key(c"BDConnecting"))
+        if result == .Ready {
+            if quartz_get(request, c"custom").raw != 0 && !store_setting("virtual.v1", text) {
+                warn("The virtual screen connected, but the custom sizes could not be saved.")
+            }
+            return
+        }
+        detach_virtual()
+        let reason = match result {
+            .Primary => "The main display changed unexpectedly. Check the display arrangement before reconnecting.",
+            .Mirrored => "macOS tried to mirror this screen. Only an extended desktop is supported.",
+            .Pending => "macOS did not make the requested timing available. Check the sizes and try again.",
+            _ => "macOS did not confirm the requested size, scale and refresh rate. Try another mode.",
+        }
+        explain("Virtual screen disconnected", reason)
+    }
+}
+
+priv fn virtual_prompt() -> str needs { UI, DisplayAPI, VirtualAPI } {
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    UI.message(alert, ns("Custom virtual screen"))
+    UI.info(alert, ns("Enter one or more modes, largest first. For example: 1280x800@60, 1024x640@60. For HiDPI, add 2x to each mode."))
+    let field = UI.init_view(UI.alloc(UI.label_class()), move rect(0.0, 0.0, 270.0, 24.0))
+    defer UI.release(field)
+    let previous = setting("virtual.v1")
+    UI.text(field, ns(if virtual_modes(previous).is_some() { previous } else { "1280x800@60" }))
+    UI.accessibility(field, ns("Virtual resolution and refresh rate"))
+    VirtualAPI.accessory(alert, field)
+    let _ = UI.add_button(alert, ns("Connect"))
+    let _ = UI.add_button(alert, ns("Cancel"))
+    if visible_dialog(alert) != 1000 { return "" }
+    quartz_text(VirtualAPI.value(field))
+}
+
+priv fn edit_virtual(action: Button) needs { UI, DisplayAPI, VirtualAPI } {
+    if action.value == 0 { detach_virtual(); return }
+    let text = match action.value {
+        1 => "1280x800@60", 2 => "1920x1080@60", 3 => "1080x1920@60",
+        4 => "1440x900@60 2x", 5 => virtual_prompt(), _ => "",
+    }
+    if text.is_empty() { return }
+    let .Some(specs) = virtual_modes(text) else {
+        warn("Enter up to eight sizes, largest first, at 24 to 120 Hz. Use the same scale for each. Each side must be at least 480 points and at most 4096 pixels, up to 4096 × 2160 pixels in total.")
+        return
+    }
+    let primary = VirtualAPI.primary()
+    if primary == 0 || !attach_virtual(specs) { warn("macOS could not connect this virtual screen."); return }
+    let local = quartz_local()
+    let request = DisplayAPI.dict(DisplayAPI.dict_class())
+    DisplayAPI.set(request, ns(text), quartz_key(c"text"))
+    DisplayAPI.set(request, UI.number(DisplayAPI.number_class(), primary.to_u64()), quartz_key(c"primary"))
+    if action.value == 5 { DisplayAPI.set(request, ns("yes"), quartz_key(c"custom")) }
+    DisplayAPI.set(local, request, quartz_key(c"BDConnecting"))
+    schedule_check(request, 1)
+}
+
+priv fn virtual_menu(mut rows: Vec<Row>) needs { UI, DisplayAPI, VirtualAPI } {
+    if !virtual_available() { return }
+    let screen = quartz_get(quartz_local(), c"BDVirtual")
+    let id = if screen.raw != 0 { VirtualAPI.id(screen) } else { 0 }
+    let online = id != 0 && DisplayAPI.online(id) != 0 && virtual_id(id)
+    rows.push(Row { depth: 0, title: "Virtual Screen", kind: "group", selected: online })
+    if screen.raw != 0 {
+        let title = if online { "Disconnect Display #$id" } else { "Remove Offline Virtual Screen" }
+        rows.push(button_row(1, move title, Button { op: VIRTUAL_SCREEN }))
+        return
+    }
+    rows.push(Row { depth: 1, title: "Extend until quit" })
+    rows.push(button_row(1, "1280 × 800", Button { op: VIRTUAL_SCREEN, value: 1 }))
+    rows.push(button_row(1, "1920 × 1080", Button { op: VIRTUAL_SCREEN, value: 2 }))
+    rows.push(button_row(1, "1080 × 1920 · Portrait", Button { op: VIRTUAL_SCREEN, value: 3 }))
+    rows.push(button_row(1, "1440 × 900 · HiDPI", Button { op: VIRTUAL_SCREEN, value: 4 }))
+    rows.push(button_row(1, "Custom…", Button { op: VIRTUAL_SCREEN, value: 5 }))
+}

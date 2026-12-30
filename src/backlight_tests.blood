@@ -1,0 +1,95 @@
+namespace bloodier
+
+test "EDID base block needs the exact vendor product serial and checksum" {
+    let edid: [u8; 128] = [0; 128]
+    for i in 1..7 { edid[i] = 255 }
+    edid[8] = 0x12
+    edid[9] = 0x34
+    edid[10] = 0xbc
+    edid[11] = 0x9a
+    edid[12] = 0x44
+    edid[13] = 0x33
+    edid[14] = 0x22
+    edid[15] = 0x11
+    edid[127] = 192
+    let id = BacklightIdentity { vendor: 0x1234, model: 0x9abc, serial: 0x11223344 }
+    assert backlight_matches(id, edid)
+    assert !backlight_matches(id, edid[..127])
+    assert !backlight_matches(BacklightIdentity { serial: 0, ..id }, edid)
+    assert !backlight_matches(BacklightIdentity { model: 0xbc9a, ..id }, edid)
+    assert !backlight_matches(BacklightIdentity { vendor: 0x3412, ..id }, edid)
+    edid[127] = 191
+    assert !backlight_matches(id, edid)
+    edid[0] = 1
+    assert !backlight_matches(id, edid)
+}
+
+test "transport accepts only the controls the app offers and either read checksum" {
+    assert backlight_packet([130, 1, 16, 253], 11)
+    assert backlight_packet([130, 1, 16, 172], 11)
+    assert backlight_packet([132, 3, 16, 1, 14, 167], 0)
+    assert !backlight_packet([132, 3, 16, 1, 14, 166], 0)
+    assert !backlight_packet([132, 3, 16, 1, 14, 167], 11)
+    assert !backlight_packet([130, 1, 16, 253], 0)
+    assert !backlight_packet([130, 1, 17, 252], 11)
+    // Contrast, input and the capability list, then power, which stays out.
+    assert backlight_packet([130, 1, 18, 255], 11) && backlight_packet([130, 1, 96, 141], 11)
+    assert backlight_packet(vcp_change(INPUT_CODE, 27), 0) && backlight_packet(vcp_change(CONTRAST_CODE, 75), 0)
+    assert backlight_packet([131, 243, 0, 32, 62], 38) && backlight_packet([131, 243, 0, 32, 111], 38)
+    assert !backlight_packet([131, 243, 0, 32, 62], 11) && !backlight_packet([131, 243, 0, 32, 63], 38)
+    assert !backlight_packet(vcp_change(0xd6, 4), 0) && !backlight_packet([130, 1, 214, 59], 11)
+    assert !backlight_packet([], 0)
+    assert !backlight_packet([130], 11)
+}
+
+test "software requests have a visible floor and a distinct read sentinel" {
+    assert backlight_percent_allowed(10) && backlight_percent_allowed(100) && backlight_percent_allowed(-1)
+    assert !backlight_percent_allowed(9) && !backlight_percent_allowed(-2) && !backlight_percent_allowed(101)
+}
+
+test "Core Foundation preserves request and response ABI without a message port" {
+    provide { std.Unsafe } {
+        provide { LightAPI } {
+            let q = BacklightRequest { display: 17, vendor: 3, model: 9, serial: 0x80001122, percent: -1 }
+            let data = LightAPI.request_data(0, q, 20)
+            defer LightAPI.release(data)
+            let request = backlight_request(data).get()?
+            assert request.display == 17 && request.vendor == 3 && request.model == 9
+            assert request.serial == 0x80001122 && request.percent == -1
+            let bytes: [u8; 20] = [0; 20]
+            LightAPI.bytes(data, move BacklightRange { length: 20 }, mut bytes[..])
+            assert bytes[0] == 17 && bytes[4] == 3 && bytes[8] == 9 && bytes[12] == 0x22
+            assert bytes[15] == 128 && bytes[16] == 255 && bytes[19] == 255
+            let reply = LightAPI.response_data(0, [73], 4)
+            defer LightAPI.release(reply)
+            assert backlight_request(reply) is .None
+            assert backlight_request(0) is .None
+            let result = -1i32
+            LightAPI.response(reply, move BacklightRange { length: 4 }, mut result)
+            assert result == 73
+            let mode = backlight_mode(LightAPI.default_mode())
+            assert mode != 0 && backlight_mode(LightAPI.common_modes()) != mode
+        }
+    }
+}
+
+test "Foundation associated request ownership survives a drained pool" {
+    provide { std.Unsafe } {
+        provide { LightAPI } {
+            let pool = LightAPI.pool()
+            defer LightAPI.drain(pool)
+            let key = LightAPI.callback().raw()
+            let owner = LightAPI.array(LightAPI.array_class())
+            assert LightAPI.saved(owner, key) == 0
+            let inner = LightAPI.pool()
+            let request = BacklightRequest { display: 42, percent: 73 }
+            let data = LightAPI.request_data(0, request, 20)
+            LightAPI.save(owner, key, data, 1)
+            LightAPI.release(data)
+            LightAPI.drain(inner)
+            assert backlight_request(LightAPI.saved(owner, key)).get()?.percent == 73
+            LightAPI.save(owner, key, 0, 1)
+            assert LightAPI.saved(owner, key) == 0
+        }
+    }
+}

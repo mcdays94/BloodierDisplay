@@ -1,0 +1,202 @@
+namespace bloodier
+
+@derive(std.Json)
+pub struct Brightness {
+    method: str,
+    percent: u64,
+    minimum: u64 = 0,
+    raw_max: u64 = 100,
+}
+
+// -1 requests a reading. The driver returns a percentage or a negative
+// status. No capability probe writes a VCP value or creates an overlay.
+priv service LightIO {
+    fn native_level(display: u64, percent: i32) -> i32
+    fn overlay(display: u64, percent: i32) -> i32
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool
+}
+
+priv layer MacLights: LightIO needs { LightAPI, DisplayAPI } {
+    fn native_level(display: u64, percent: i32) -> i32 {
+        platform_native_light(display, percent)
+    }
+    fn overlay(display: u64, percent: i32) -> i32 {
+        platform_software_light(display, percent)
+    }
+    fn monitor(display: u64, request: [u8], mut reply: [u8]) -> bool {
+        platform_monitor_light(display, request, mut reply)
+    }
+}
+
+// Each wrong or empty answer costs about 75 ms. A monitor that never answers
+// is given up on after 0.5 s.
+priv const MISSES: u64 = 6
+priv const READS: u64 = 16
+priv const WRITES: u64 = 3
+
+// Monitor Control Command Set codes, called VCP codes.
+priv const BRIGHTNESS_CODE: u8 = 0x10
+priv const CONTRAST_CODE: u8 = 0x12
+priv const INPUT_CODE: u8 = 0x60
+
+priv fn check_byte(seed: u8, packet: [u8]) -> u8 {
+    let value = seed
+    for byte in packet { value ^= byte }
+    value
+}
+
+@derive(Copy, Eq)
+priv struct Reading { value: u64, top: u64 }
+
+// A null response or a monitor's unsupported-feature reply is not zero.
+priv fn decode_vcp(reply: [u8], code: u8) -> Option<Reading> {
+    if reply.len() != 11 || reply[0] != 0x6e || reply[1] != 0x88 ||
+       reply[2] != 2 || reply[3] != 0 || reply[4] != code || reply[5] != 0 ||
+       check_byte(0x50, reply) != 0 { return .None }
+    .Some(Reading { top: reply[6].to_u64() * 256 + reply[7].to_u64(),
+                    value: reply[8].to_u64() * 256 + reply[9].to_u64() })
+}
+
+priv fn as_level(now: Reading, code: u8) -> Option<Brightness> {
+    if now.top == 0 || now.value > now.top { return .None }
+    .Some(Brightness { method: if code == CONTRAST_CODE { "contrast" } else { "ddc" },
+                       percent: (now.value * 100 + now.top / 2) / now.top, raw_max: now.top })
+}
+
+priv fn valid_reply(reply: [u8]) -> bool {
+    if reply.len() < 6 || reply[0] != 0x6e || reply[1] < 0x83 { return false }
+    let size = reply[1].to_u64() - 0x80 + 3
+    size <= reply.len() && check_byte(0x50, reply[..size]) == 0
+}
+
+priv fn answers(question: [u8], reply: [u8]) -> bool {
+    if !valid_reply(reply) { return false }
+    if question[0] == 0x83 { reply[2] == 0xe3 && reply[3] == question[2] && reply[4] == question[3] }
+    else { reply[2] == 2 && reply[4] == question[2] }
+}
+
+priv fn blank(reply: [u8]) -> bool {
+    for byte in reply { if byte != reply[0] { return false } }
+    true
+}
+
+// Apps share one connection. Another one can collect this answer, which
+// leaves an empty message, or its own answer can arrive here instead.
+priv fn ask(display: u64, question: Vec<u8>, size: u64) -> Option<Vec<u8>> needs { LightIO } {
+    let misses = 0u64
+    for attempt in 0u64..READS {
+        // Some IOAVService connections include the host address in the checksum.
+        let request = question.clone()
+        request.push(check_byte(if attempt % 2 == 0 { 0x6e } else { 0x3f }, question))
+        let reply = Vec.filled<u8>(size, 0)
+        if !LightIO.monitor(display, request, mut reply[..]) { return .None }
+        if answers(question, reply) { return .Some(move reply) }
+        if !valid_reply(reply) { misses += 1 }
+        // The same byte throughout means nothing speaks DDC here.
+        if misses == MISSES || (misses > 1 && blank(reply)) { return .None }
+    }
+    .None
+}
+
+priv fn read_vcp(display: u64, code: u8) -> Option<Reading> needs { LightIO } {
+    decode_vcp(ask(display, [0x82, 1, code], 11)?, code)
+}
+
+priv fn read_level(display: u64, code: u8) -> Option<Brightness> needs { LightIO } {
+    as_level(read_vcp(display, code)?, code)
+}
+
+priv fn monitor_ready(panel: Panel) -> bool { panel.active && !panel.mirrored && !panel.built_in }
+
+priv fn read_light(panel: Panel, software_only: bool) -> Option<Brightness> needs { LightIO } {
+    if !panel.active || panel.mirrored { return .None }
+    let id = panel.id
+    let software = LightIO.overlay(id, -1)
+    // An existing dimmer must remain reachable even if the hardware starts
+    // responding again. Returning it to 100 removes it.
+    if software >= 10 && (software < 100 || (software_only && software == 100)) {
+        return .Some(Brightness { method: "software", percent: software.to_u64(), minimum: 10 })
+    }
+    if software_only { return .None }
+    let value = LightIO.native_level(id, -1)
+    if value >= 0 && value <= 100 {
+        return .Some(Brightness { method: "native", percent: value.to_u64() })
+    }
+    if !panel.built_in {
+        if read_level(id, BRIGHTNESS_CODE) is .Some(level) { return .Some(move level) }
+    }
+    if software != 100 { return .None }
+    .Some(Brightness { method: "software", percent: 100, minimum: 10 })
+}
+
+priv fn brightness_for(panel: Panel) -> Option<Brightness> needs { LightIO } {
+    read_light(panel, false)
+}
+
+// Read what a slider or a command controls. The numbers are light_method's.
+priv fn read_method(panel: Panel, method: u64) -> Option<Brightness> needs { LightIO } {
+    if method != 4 { return read_light(panel, method == 3) }
+    if monitor_ready(panel) { read_level(panel.id, CONTRAST_CODE) } else { .None }
+}
+
+priv fn light_method(level: Brightness) -> u64 {
+    match level.method { "native" => 1, "ddc" => 2, "software" => 3, "contrast" => 4, _ => 0 }
+}
+
+priv fn light_title(level: Brightness) -> str {
+    match level.method {
+        "software" => "Software brightness",
+        "ddc" => "Brightness · DDC",
+        "contrast" => "Contrast",
+        _ => "Brightness",
+    }
+}
+
+priv fn vcp_change(code: u8, value: u64) -> Vec<u8> {
+    let packet: Vec<u8> = [0x84, 3, code, (value / 256).to_u8(), (value % 256).to_u8()]
+    let checksum = check_byte(0x3f, packet)
+    packet.push(checksum)
+    move packet
+}
+
+priv fn write_level(display: u64, code: u8, percent: u64, top: u64) -> i32 needs { LightIO } {
+    if top == 0 || top > 65535 || percent > 100 { return -1 }
+    let raw = (percent * top + 50) / 100
+    let packet = vcp_change(code, raw)
+    // Compare with the quantised target. A display with five levels can
+    // report 60% after a 50% request, but an ignored command is an error.
+    let expected = (raw * 100 + top / 2) / top
+    // A monitor drops a change that arrives while it answers another app.
+    // Setting the same level again is safe.
+    for _ in 0u64..WRITES {
+        let empty: Vec<u8> = []
+        if !LightIO.monitor(display, packet, mut empty[..]) { return -1 }
+        // Without a readable answer, ask for the change again. If the monitor
+        // is gone, that fails at once.
+        let .Some(actual) = read_level(display, code) else { continue }
+        if actual.raw_max != top { return -1 }
+        if actual.percent == expected { return expected.to_i32() }
+    }
+    -1
+}
+
+// A failed hardware write must never silently add a second dimming method.
+priv fn adjust(display: u64, level: Brightness, wanted: u64, dry: bool) -> i32 needs { LightIO } {
+    if wanted < level.minimum || wanted > 100 { return -3 }
+    if dry || wanted == level.percent { return wanted.to_i32() }
+    match level.method {
+        "native" => LightIO.native_level(display, wanted.to_i32()),
+        "ddc" => write_level(display, BRIGHTNESS_CODE, wanted, level.raw_max),
+        "contrast" => write_level(display, CONTRAST_CODE, wanted, level.raw_max),
+        "software" => LightIO.overlay(display, wanted.to_i32()),
+        _ => -1,
+    }
+}
+
+priv fn move_slider(display: u64, method: u64, panel: Panel, wanted: u64) -> i32 needs { LightIO } {
+    if display != panel.id { return -1 }
+    let .Some(level) = read_method(panel, method) else { return -1 }
+    if light_method(level) != method { return -1 }
+    adjust(display, level, wanted, false)
+}
+

@@ -1,0 +1,45 @@
+namespace bloodier
+
+// Apple Virtual omits valid HiDPI timings from CGDisplayCopyAllDisplayModes
+// until selected. Only supplement the public catalogue on this guest device.
+// Never infer a physical panel's desktop eligibility from a private record.
+priv fn extended_count(d: u32) -> u64 needs { DisplayAPI } {
+    if DisplayAPI.vendor(d) != 0 || DisplayAPI.model(d) != 0 || quartz_machine() != 1 { return 0 }
+    let count = 0i32
+    if DisplayAPI.extra_count(d, mut count) != 0 || count <= 0 || count > 1024 { return 0 }
+    count.to_u64()
+}
+
+// Check the versioned 212-byte record, both IDs, logical and backing
+// sizes, valid/safe flags and fixed-point rate before exposing a timing.
+priv fn extended_timing(words: [u32], index: u64) -> Option<Mode> {
+    if words.len() != 53 || words[46] != 212 || words[0].to_u64() != index ||
+       words[0] != words[49] || words[1] != 0x00200001 || words[48] != 0x00200003 ||
+       words[52] != 0x40000000 { return .None }
+    let width = words[2].to_u64()
+    let height = words[3].to_u64()
+    let rate = (words[47].to_u64() * 1000 + 32768) / 65536
+    if width == 0 || height == 0 || words[50].to_u64() != 2 * width || words[51].to_u64() != 2 * height ||
+       rate == 0 || rate > 240000 || words[9].to_u64() * 1000 != rate { return .None }
+    .Some(Mode { id: index, width, height, pixel_width: width * 2, pixel_height: height * 2,
+                 millihertz: rate, usable: true, hidpi: true })
+}
+
+priv fn extra_at(d: u32, index: u64) -> Option<Mode> needs { DisplayAPI } {
+    let raw = Vec.filled<u32>(53, 0)
+    if DisplayAPI.extra_description(d, index.to_i32(), mut raw[..], 212) != 0 { return .None }
+    extended_timing(raw, index)
+}
+
+priv fn append_extra_modes(d: u32, seen: Map<u64, Mode>, mut modes: Vec<Mode>) needs { DisplayAPI } {
+    let count = extended_count(d)
+    for i in 0..count {
+        if seen.lookup(i).is_some() { continue }
+        if extra_at(d, i) is .Some(m) { modes.push(m) }
+    }
+}
+
+priv fn extra_matches(d: u32, target: Mode) -> bool needs { DisplayAPI } {
+    if target.id >= extended_count(d) { return false }
+    extra_at(d, target.id) == .Some(target)
+}

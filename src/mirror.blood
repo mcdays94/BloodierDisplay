@@ -1,0 +1,111 @@
+namespace bloodier
+
+@repr(C)
+@derive(Copy, Eq, std.Json)
+pub struct MirrorInfo {
+    display: u64,
+    source: u64,
+    active: bool,
+    mirrored: bool,
+    fixed: bool,
+    restricted: bool = false,
+    unviewed: bool = false,
+}
+
+priv fn links() -> Vec<MirrorInfo> needs { DisplayAPI } {
+    let result: Vec<MirrorInfo> = []
+    let count = platform_count()
+    let restricted = count > 1 && !quartz_mirroring_allowed()
+    for i in 0..count {
+        let link = platform_mirror_info(i)
+        link.restricted = restricted
+        result.push(link)
+    }
+    move result
+}
+
+priv fn link_for(group: [MirrorInfo], display: u64) -> Option<MirrorInfo> {
+    for entry in group {
+        if entry.display == display { return .Some(entry) }
+    }
+    .None
+}
+
+priv fn mirror_block(group: [MirrorInfo], source: u64, target: u64) -> str {
+    let .Some(to) = link_for(group, target) else { return "Target display not found." }
+    if to.restricted { return "Mirroring requires a physical Mac. A virtual machine can log out during a mirror change." }
+    let other = if source == 0 { to.source } else { source }
+    if to.unviewed || (link_for(group, other) is .Some(peer) && peer.unviewed) {
+        return "Mirroring is disabled for BloodierDisplay's virtual screen."
+    }
+    if to.fixed { return "macOS requires this mirror connection." }
+    if source == 0 {
+        if to.source == 0 { return "Choose the receiving display to stop a mirror." }
+        if !link_for(group, to.source).is_some() { return "Mirror source disconnected." }
+        return ""
+    }
+    if target == source { return "Choose two different screens." }
+    let .Some(from) = link_for(group, source) else { return "Source display not found." }
+    if !from.active || from.source != 0 { return "The source must be an active, independent desktop." }
+    if !to.active || to.mirrored || to.source != 0 {
+        return "Choose an extended screen as the target. Stop its existing mirror first."
+    }
+    ""
+}
+
+priv service MirrorDriver {
+    fn apply(target: u64, source: u64, phase: u64) -> i32
+    fn confirm(message: str) -> bool
+}
+
+priv layer MacMirrors: MirrorDriver needs { DisplayAPI, UI } {
+    fn apply(target: u64, source: u64, phase: u64) -> i32 {
+        platform_mirror(target, source, phase)
+    }
+    fn confirm(message: str) -> bool { ask_keep(message) }
+}
+
+priv fn mirror_change(group: [MirrorInfo], source: u64, target: u64, dry: bool)
+    -> Outcome needs { MirrorDriver } {
+    let reason = mirror_block(group, source, target)
+    if !reason.is_empty() { return refused(move reason) }
+    let message = if source == 0 { "Extend the desktop to display #$target" }
+                  else { "Show display #$source on display #$target" }
+    if dry { return Outcome { code: 0, message: "Preview only: $message" } }
+    let preview = MirrorDriver.apply(target, source, 0)
+    if preview != 0 && preview != -2 {
+        return refused("Could not start mirroring preview. Check the connections and try again. Quartz: $preview.")
+    }
+    let accepted = preview == 0 && MirrorDriver.confirm(message)
+    if accepted && MirrorDriver.apply(target, source, 1) == 0 {
+        return Outcome { code: 0, message: "Kept until logout: $message" }
+    }
+    if MirrorDriver.apply(target, source, 2) != 0 {
+        return unresolved_preview("Could not verify the old display configuration. Check Displays in System Settings.")
+    }
+    if accepted || preview != 0 { return refused("Quartz rejected this mirror. Restored the previous configuration.") }
+    Outcome { code: 3, message: "Restored the previous display configuration." }
+}
+
+priv fn add_mirrors(mut rows: Vec<Row>, group: [MirrorInfo], d: MirrorInfo) {
+    if group.len() < 2 { return }
+    if d.source != 0 {
+        rows.push(Row { depth: 0, title: "Showing display #${d.source}" })
+        if mirror_block(group, 0, d.display).is_empty() {
+            rows.push(button_row(0, "Stop Mirroring", Button { op: MIRROR, display: d.display }))
+        }
+        return
+    }
+    let items: Vec<Row> = []
+    for t in group {
+        if t.source == d.display && mirror_block(group, 0, t.display).is_empty() {
+            items.push(button_row(1, "Stop Mirroring on #${t.display}", Button { op: MIRROR, display: t.display }))
+        } else if mirror_block(group, d.display, t.display).is_empty() {
+            items.push(button_row(1, "Show on Display #${t.display}",
+                                  Button { op: MIRROR, display: t.display, value: d.display }))
+        }
+    }
+    if items.is_empty() { return }
+    rows.push(Row { depth: 0, title: "Mirror Display", kind: "group" })
+    for item in move items { rows.push(move item) }
+}

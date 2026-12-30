@@ -1,0 +1,627 @@
+namespace bloodier
+
+priv fn ns(value: str) -> QuartzRef needs { UI, DisplayAPI } {
+    if value.is_empty() { return quartz_key(c"") }
+    UI.auto(UI.init_text(UI.alloc(DisplayAPI.string_class()), value, value.len(), 4))
+}
+
+priv fn global_string(address: std.ffi.Ptr<u64>) -> QuartzRef needs { UI } {
+    let raw = 0u64
+    let _ = UI.copy_symbol(mut raw, address, 8)
+    QuartzRef { raw }
+}
+
+priv fn app() -> QuartzRef needs { UI } {
+    let a = UI.shared(UI.application_class())
+    let _ = UI.policy(a, 1)
+    a
+}
+
+priv fn bind(cls: u64, name: std.ffi.CStr, imp: u64) -> bool needs { UI } {
+    UI.method(cls, UI.sel(name), imp, c"v@:@")
+}
+
+priv fn controller_class() -> u64 needs { UI } {
+    let name = c"BloodierController"
+    let existing = UI.find(name)
+    if existing != 0 { return existing }
+    let cls = UI.subclass(UI.object_class(), name, 0)
+    if cls == 0 { return 0 }
+    if !bind(cls, c"menuNeedsUpdate:", UI.update_fn().raw()) ||
+       !bind(cls, c"menuDidClose:", UI.close_fn().raw()) ||
+       !bind(cls, c"discardMenu:", UI.discard_fn().raw()) ||
+       !bind(cls, c"choose:", UI.select_fn().raw()) ||
+       !bind(cls, c"applyAction:", UI.apply_fn().raw()) ||
+       !bind(cls, c"verifyVirtual:", UI.connected_fn().raw()) ||
+       !bind(cls, c"adjustSlider:", UI.slider_fn().raw()) ||
+       !bind(cls, c"applicationDidChangeScreenParameters:", UI.screens_fn().raw()) ||
+       !bind(cls, c"applicationWillTerminate:", UI.quit_fn().raw()) ||
+       !bind(cls, c"tick:", UI.tick_fn().raw()) ||
+       !bind(cls, c"presentPreview:", UI.present_fn().raw()) ||
+       !bind(cls, c"fadeNotices:", UI.fade_fn().raw()) ||
+       !bind(cls, c"pressBrightness:", UI.press_fn().raw()) ||
+       !bind(cls, c"holdKey:", UI.hold_fn().raw()) ||
+       !bind(cls, c"checkKeys:", UI.keys_fn().raw()) ||
+       !bind(cls, c"openApp:", UI.open_fn().raw()) ||
+       !UI.method(cls, UI.sel(c"applicationShouldHandleReopen:hasVisibleWindows:"), UI.reopen_fn().raw(), c"B@:@B") ||
+       !bind(cls, c"expire:", UI.timeout_fn().raw()) {
+        UI.dispose(cls)
+        return 0
+    }
+    UI.register(cls)
+    cls
+}
+
+priv fn controller() -> QuartzRef needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let owner = quartz_get(local, c"BDController")
+    if owner.raw != 0 { return owner }
+    let cls = controller_class()
+    if cls == 0 { return QuartzRef {} }
+    let obj = UI.auto(UI.create(QuartzRef { raw: cls }))
+    DisplayAPI.set(local, obj, quartz_key(c"BDController"))
+    obj
+}
+
+@c_fn("bloodier_timeout")
+pub fn expire_preview(_sender: u64, _cmd: u64, _timer: u64) {
+    provide { UI, DisplayAPI } {
+        let local = quartz_local()
+        if quartz_get(local, c"BDDeadline").raw == 0 { return }
+        let menu = quartz_get(local, c"BDTracking")
+        if menu.raw != 0 { UI.cancel(menu) }
+        UI.abort(UI.shared(UI.application_class()))
+    }
+}
+
+// Only redraw the count. The separate one-shot timer above ends the preview.
+@c_fn("bloodier_tick")
+pub fn count_down(_sender: u64, _cmd: u64, _timer: u64) {
+    provide { UI, DisplayAPI } {
+        let label = quartz_get(quartz_local(), c"BDCountdown")
+        let deadline = quartz_get(quartz_local(), c"BDDeadline")
+        if label.raw != 0 && deadline.raw != 0 { UI.text(label, ns(countdown(UI.remaining(deadline)))) }
+    }
+}
+
+priv fn recovery_origin(area: QuartzRect, panel: QuartzRect) -> Point {
+    let dx = if area.width > panel.width { (area.width - panel.width) / 2.0 } else { 0.0 }
+    let dy = if area.height > panel.height { (area.height - panel.height) / 2.0 } else { 0.0 }
+    Point { x: area.x + dx, y: area.y + dy }
+}
+
+@derive(Copy)
+priv struct AlertScreen { id: u64, unviewed: bool = false }
+
+priv fn recovery_screen(current: u64, screens: [AlertScreen]) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..screens.len() {
+        let screen = screens[i]
+        if screen.id == 0 || screen.unviewed { continue }
+        if screen.id == current { return .None }
+        if first is .None { first = .Some(i) }
+    }
+    first
+}
+
+// AppKit chooses the alert's screen when the modal loop starts. Our virtual
+// desktop has no viewer, so don't leave its own recovery prompt there.
+@c_fn("bloodier_present")
+pub fn present_preview(_sender: u64, _cmd: u64, timer: u64) {
+    provide { UI, DisplayAPI } {
+        let .Some(win) = UI.user_info(QuartzRef { raw: timer }) else { return }
+        let current = if UI.screen(win) is .Some(s) { screen_id(s) } else { 0 }
+        let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+        let options: Vec<AlertScreen> = []
+        for i in 0..DisplayAPI.count(screens) {
+            let id = screen_id(DisplayAPI.at(screens, i))
+            options.push(AlertScreen { id, unviewed: virtual_id(id.to_u32()) })
+        }
+        if recovery_screen(current, options) is .Some(i) {
+            let other = DisplayAPI.at(screens, i)
+            UI.origin(win, recovery_origin(UI.visible(other), UI.bounds(win)))
+        }
+        UI.activate(UI.shared(UI.application_class()))
+        UI.focus(win, .None)
+    }
+}
+
+// The status menu can be opened during a modal alert. Its nested event loop
+// must not pause the deadline or leave an invisible recovery dialog open.
+priv fn modal_timer(timer: QuartzRef) needs { UI } {
+    let main_loop = UI.run_loop(UI.loop_class())
+    UI.add_timer(main_loop, timer, global_string(UI.modal_mode()))
+    UI.add_timer(main_loop, timer, global_string(UI.tracking_mode()))
+}
+
+priv fn visible_dialog(alert: QuartzRef) -> i64 needs { UI, DisplayAPI } {
+    let target = controller()
+    if target.raw == 0 { return -1 }
+    UI.activate(app())
+    let present = UI.timer(UI.timer_class(), 0.05, target, UI.sel(c"presentPreview:"), UI.window(alert), false)
+    modal_timer(present)
+    defer UI.invalidate(present)
+    UI.modal(alert)
+}
+
+// Changing Revert's key equivalent to Escape removes AppKit's Return default.
+// Only the countdown view in the active alert needs to recognise Escape.
+priv fn cancel_key(code: u16, flags: u64) -> bool { code == 53 && (flags & 0x1e0000) == 0 }
+
+@c_fn("bloodier_cancel_key")
+pub fn cancel_preview_key(_view: u64, _cmd: u64, raw: u64) -> u8 {
+    provide { UI, DisplayAPI } {
+        let event = QuartzRef { raw }
+        if UI.event_type(event) != 10 || !cancel_key(UI.key_code(event), UI.flags(event)) ||
+           quartz_get(quartz_local(), c"BDDeadline").raw == 0 { return 0 }
+        UI.abort(UI.shared(UI.application_class()))
+        1
+    }
+}
+
+priv fn countdown_view(label: QuartzRef) -> QuartzRef needs { UI } {
+    let name = c"BloodierCountdown"
+    let cls = UI.find(name)
+    if cls == 0 {
+        cls = UI.subclass(UI.view_class(), name, 0)
+        if cls == 0 { return label }
+        if !UI.method(cls, UI.sel(c"performKeyEquivalent:"), UI.cancel_key_fn().raw(), c"B@:@") {
+            UI.dispose(cls)
+            return label
+        }
+        UI.register(cls)
+    }
+    let box = UI.auto(UI.init_view(UI.alloc(QuartzRef { raw: cls }), move UI.bounds(label)))
+    UI.append(box, label)
+    box
+}
+
+// The standard alert can be taller than a 400 × 300 desktop. Keep the
+// live countdown and both actions, omitting only the extra description.
+priv fn compact_preview(height: f64) -> bool { height < 420.0 }
+
+priv fn short_desktop() -> bool needs { DisplayAPI } {
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        let id = screen_id(DisplayAPI.at(screens, i)).to_u32()
+        if id != 0 && compact_preview(DisplayAPI.bounds(id).height) { return true }
+    }
+    false
+}
+
+// Revert is the default even if the user presses Return. Only the second
+// button, before the deadline, promotes a preview to the login session.
+priv fn ask_keep(description: str) -> bool needs { UI, DisplayAPI } {
+    let a = app()
+    if quartz_get(quartz_local(), c"BDStatus").raw == 0 { UI.finish_launch(a) }
+    let target = controller()
+    if target.raw == 0 { return false }
+    // The menu knows screen names. The CLI shows its own description.
+    let prompt = quartz_text(quartz_get(quartz_local(), c"BDPrompt"))
+    if prompt.is_empty() { prompt = description.clone() }
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    if short_desktop() { UI.message(alert, ns("Keep this change?")) }
+    else {
+        UI.message(alert, ns("Keep this display change?"))
+        UI.info(alert, ns("$prompt\n\nReverts automatically after 15 seconds."))
+    }
+    let _ = UI.add_button(alert, ns("Revert"))
+    let _ = UI.add_button(alert, ns("Keep Until Logout"))
+    let label = UI.label(UI.label_class(), ns(countdown(15.0)))
+    UI.font(label, UI.digits(UI.font_class(), 12.0, 0.0))
+    UI.color(label, UI.secondary(UI.color_class()))
+    UI.fit(label)
+    UI.accessory(alert, countdown_view(label))
+    let deadline = UI.date(UI.date_class(), 15.0)
+    let local = quartz_local()
+    DisplayAPI.set(local, label, quartz_key(c"BDCountdown"))
+    DisplayAPI.set(local, deadline, quartz_key(c"BDDeadline"))
+    defer {
+        DisplayAPI.remove(local, quartz_key(c"BDCountdown"))
+        DisplayAPI.remove(local, quartz_key(c"BDDeadline"))
+    }
+    let timer = UI.timer(UI.timer_class(), 15.0, target, UI.sel(c"expire:"), .None, false)
+    modal_timer(timer)
+    let pulse = UI.timer(UI.timer_class(), 1.0, target, UI.sel(c"tick:"), .None, true)
+    modal_timer(pulse)
+    let response = visible_dialog(alert)
+    UI.invalidate(pulse)
+    UI.invalidate(timer)
+    response == 1001 && UI.remaining(deadline) > 0.0
+}
+
+priv fn explain(title: str, description: str) needs { UI, DisplayAPI } {
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    UI.message(alert, ns(title))
+    UI.info(alert, ns(description))
+    let _ = visible_dialog(alert)
+}
+
+priv fn warn(description: str) needs { UI, DisplayAPI } { explain("BloodierDisplay", description) }
+
+// Quartz drops app-only changes when their process exits. Offer that exit
+// directly if a change could not be undone.
+priv fn offer_quit(description: str) needs { UI, DisplayAPI } {
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    UI.message(alert, ns("A display preview may still be active"))
+    UI.info(alert, ns("$description\n\nQuitting releases app-only previews, removes dimming and disconnects any virtual screen created here."))
+    let _ = UI.add_button(alert, ns("Quit BloodierDisplay"))
+    let _ = UI.add_button(alert, ns("Not Now"))
+    if visible_dialog(alert) == 1000 { UI.later(app(), UI.sel(c"terminate:"), .None, 0.0) }
+}
+
+priv fn report_change(b: Button, result: Outcome) needs { UI, DisplayAPI } {
+    if preview_stuck(result) { offer_quit(result.message) }
+    else if result.code == 1 { explain(problem_title(b.op), result.message) }
+    else if result.code == 0 && (b.op == SAVE || b.op == CLEAR) {
+        let saved = b.op == SAVE
+        let _ = flash(b.display, if saved { "star.fill" } else { "star.slash" },
+                      "Favourite ${b.value} ${if saved { "saved" } else { "cleared" }}", "")
+    }
+}
+
+priv fn screen_id(screen: QuartzRef) -> u64 needs { DisplayAPI } {
+    let number = quartz_get(DisplayAPI.device(screen), c"NSScreenNumber")
+    if number.raw == 0 { return 0 }
+    DisplayAPI.uint(number).to_u64()
+}
+
+priv fn rect(x: f64, y: f64, width: f64, height: f64) -> QuartzRect {
+    QuartzRect { x, y, width, height }
+}
+
+priv fn label_at(view: QuartzRef, text: str, frame: QuartzRect) -> QuartzRef needs { UI, DisplayAPI } {
+    let label = UI.label(UI.label_class(), ns(text))
+    UI.frame(label, move frame)
+    UI.append(view, label)
+    label
+}
+
+priv fn keep_action(owner: QuartzRef, value: MenuAction) needs { UI, DisplayAPI } {
+    let data = UI.data(DisplayAPI.data_class(), value, std.mem.size_of<MenuAction>())
+    UI.associate(owner, UI.select_fn().raw(), data.raw, 1)
+}
+
+priv fn get_action(owner: QuartzRef) -> MenuAction needs { UI } {
+    let data = QuartzRef { raw: UI.associated(owner, UI.select_fn().raw()) }
+    let value = MenuAction {}
+    if data.raw != 0 && UI.length(data) == std.mem.size_of<MenuAction>() {
+        UI.read(data, mut value, std.mem.size_of<MenuAction>())
+    }
+    value
+}
+
+priv fn slider_view(target: QuartzRef, row: Row, level: Brightness) -> QuartzRef needs { UI, DisplayAPI } {
+    let box = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move rect(0.0, 0.0, 276.0, 54.0)))
+    UI.resize(box, 2)
+    let method = light_method(level)
+    // Contrast shares its menu with ticked rows, which AppKit indents.
+    let left = if method == 4 { 9.0 } else { 0.0 }
+    let _ = label_at(box, row.title, rect(17.0 + left, 29.0, 146.0, 18.0))
+    let label = label_at(box, "${level.percent}%", rect(165.0, 29.0, 94.0, 18.0))
+    UI.align(label, 2) // NSTextAlignmentRight on arm64
+    UI.resize(label, 1)
+    UI.color(label, UI.secondary(UI.color_class()))
+    let slider = UI.slider(UI.slider_class(), level.percent.to_f64(), level.minimum.to_f64(),
+                           100.0, target, UI.sel(c"adjustSlider:"))
+    UI.frame(slider, move rect(15.0 + left, 5.0, 246.0 - left, 22.0))
+    UI.resize(slider, 2)
+    UI.continuous(slider, method != 2 && method != 4)
+    // Several screens can each have a Brightness slider. Name its screen.
+    UI.accessibility(slider, ns(if row.detail.is_empty() { row.title.clone() } else { "${row.title}, ${row.detail}" }))
+    UI.identifier(slider, ns(row_identifier(row)))
+    UI.tip(slider, ns(match method {
+        3 => "100% removes the dimming.",
+        2 | 4 => "Release to send the new level to the monitor.",
+        _ => "Software Dimming is in Display Options, or hold Option when you open the menu.",
+    }))
+    UI.associate(slider, UI.slider_fn().raw(), label.raw, 1)
+    keep_action(slider, MenuAction { button: Button { op: LIGHT, display: row.display, value: method } })
+    UI.append(box, slider)
+    box
+}
+
+@c_fn("bloodier_slider")
+pub fn change_slider(_owner: u64, _cmd: u64, raw: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights } {
+            let slider = QuartzRef { raw }
+            let action = get_action(slider).button
+            let label = QuartzRef { raw: UI.associated(slider, UI.slider_fn().raw()) }
+            let wanted = UI.value(slider)
+            if action.op != LIGHT || wanted < 0 || wanted > 100 || busy() { return }
+            for i in 0..platform_count() {
+                let p = platform_panel(i)
+                if p.id != action.display { continue }
+                let actual = move_slider(p.id, action.value, p, wanted.to_u64())
+                if actual >= 0 && actual <= 100 {
+                    UI.set_value(slider, actual.to_i64())
+                    UI.text(label, ns("$actual%"))
+                    return
+                }
+                // Show the level still in use, not the one that failed.
+                if read_method(p, action.value) is .Some(level) {
+                    if light_method(level) == action.value {
+                        UI.set_value(slider, level.percent.to_i64())
+                        UI.text(label, ns("Not changed"))
+                        return
+                    }
+                }
+            }
+            UI.enable(slider, false)
+            UI.text(label, ns("Unavailable"))
+        }
+    }
+}
+
+priv fn new_menu(title: QuartzRef) -> QuartzRef needs { UI } {
+    let menu = UI.auto(UI.init_menu(UI.alloc(UI.menu_class()), title))
+    UI.autoenable(menu, false)
+    menu
+}
+
+priv fn row_action(row: Row) -> MenuAction {
+    if row.button is .Some(b) { return MenuAction { button: b } }
+    if row.placement is .Some(p) { return MenuAction { button: Button { op: POSITION }, placement: p } }
+    if row.kind == "identify" { return MenuAction { button: Button { op: IDENTIFY } } }
+    if row.kind == "mode" {
+        return MenuAction { button: Button { op: SET_MODE, display: row.display, value: row.mode } }
+    }
+    MenuAction {}
+}
+
+priv fn build_menu(menu: QuartzRef, owner: QuartzRef, rows: Vec<Row>) needs { UI, DisplayAPI } {
+    UI.clear(menu)
+    let levels: [QuartzRef; 4] = [menu; 4]
+    for row in rows {
+        if row.depth >= levels.len() { continue }
+        let parent = levels[row.depth]
+        if row.kind == "separator" {
+            UI.add(parent, UI.separator(UI.item_class()))
+            continue
+        }
+        let title = ns(row.title)
+        if row.kind == "header" {
+            UI.add(parent, UI.heading(UI.item_class(), title))
+            continue
+        }
+        let action = row_action(row)
+        let quit = row.kind == "quit"
+        let sel = if quit { UI.sel(c"terminate:") }
+                  else if action.button.op != 0 { UI.sel(c"choose:") } else { 0 }
+        let key = if quit { quartz_key(c"q") } else { quartz_key(c"") }
+        let item = UI.init_item(UI.alloc(UI.item_class()), title, sel, key)
+        if row.selected { UI.state(item, 1) }
+        let id = row_identifier(row)
+        if !id.is_empty() { UI.identifier(item, ns(id)) }
+        if !row.detail.is_empty() && row.brightness is .None { UI.subtitle(item, ns(row.detail)) }
+        if (row.kind == "group" || row.kind == "monitor") && row.depth + 1 < levels.len() {
+            let child = new_menu(title)
+            levels[row.depth + 1] = child
+            UI.submenu(item, child)
+            if row.kind == "monitor" {
+                // Stays empty until it opens. See update_menu.
+                UI.delegate(child, .Some(owner))
+                keep_action(child, MenuAction { button: Button { op: CONTROLS, display: row.display } })
+            }
+        } else if row.layout is .Some(tiles) {
+            if canvas(tiles, row.names, menu) is .Some(view) { UI.view(item, view) }
+            else { UI.enable(item, false) }
+        } else if row.brightness is .Some(level) {
+            UI.view(item, slider_view(owner, row, level))
+        } else if quit {
+            // A nil target lets AppKit find the application via the responder chain.
+            UI.enable(item, true)
+        } else if action.button.op != 0 {
+            UI.target(item, owner)
+            keep_action(item, action)
+        } else { UI.enable(item, false) }
+        UI.add(parent, item)
+        UI.release(item)
+    }
+}
+
+priv fn busy() -> bool needs { DisplayAPI } { quartz_get(quartz_local(), c"BDBusy").raw != 0 }
+
+priv fn start_action() needs { DisplayAPI } {
+    DisplayAPI.set(quartz_local(), DisplayAPI.boolean(DisplayAPI.number_class(), true), quartz_key(c"BDBusy"))
+}
+
+priv fn finish_action() needs { DisplayAPI } {
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDBusy"))
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDPrompt"))
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDQuartz"))
+}
+
+priv fn queue_action(sender: QuartzRef) needs { DisplayAPI, UI } {
+    if busy() { return }
+    start_action()
+    UI.later(controller(), UI.sel(c"applyAction:"), .Some(sender), 0.0)
+}
+
+@c_fn("bloodier_select")
+pub fn select_action(_owner: u64, _cmd: u64, sender: u64) {
+    provide { UI, DisplayAPI } { queue_action(QuartzRef { raw: sender }) }
+}
+
+priv fn perform(action: MenuAction)
+    needs { UI, DisplayAPI, LightAPI, LightIO, VirtualAPI, Driver, LayoutDriver, MirrorDriver,
+            KeyboardAPI, ShortcutIO, Slots } {
+    let b = action.button
+    if b.op == IDENTIFY { let _ = identify(b.display, false); return }
+    if b.op == SHORTCUT { change_shortcut(b.value / 3, b.value % 3); return }
+    if b.op == LOGIN { change_login(b.value == 1); return }
+    if b.op == RESET { reset_settings(); return }
+    if b.op == WELCOME { if b.value == 1 { quit_rival() } else { finish_welcome() }; return }
+    if b.op == LEVEL || b.op == DIM || b.op == CONTRAST { set_level(b); return }
+    if b.op == INPUT { switch_input(b); return }
+    if b.op == SLEEP_RULE { edit_sleep(b); return }
+    if b.op == VIRTUAL_SCREEN { edit_virtual(b); return }
+    let prompt = action_prompt(action, panel_names())
+    if !prompt.is_empty() { DisplayAPI.set(quartz_local(), ns(prompt), quartz_key(c"BDPrompt")) }
+    let result = if b.op == POSITION { arrange(desktop(), action.placement, false) }
+        else if b.op == MIRROR { mirror_change(links(), b.value, b.display, false) }
+        else if find_display(b.display) is .Some(screen) {
+            if b.op == SET_MODE { switch_mode(screen, b.value, false) }
+            else { favourite(screen, b, false) }
+        } else { refused("The selected display is no longer available.") }
+    report_change(b, result)
+}
+
+@c_fn("bloodier_apply")
+pub fn apply_action(_owner: u64, _cmd: u64, sender: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, VirtualAPI, LightAPI, MacLights, KeyboardAPI, Quartz, Desktop, MacMirrors, MacKeys, MacSlots } {
+            perform(get_action(QuartzRef { raw: sender }))
+            if quartz_get(quartz_local(), c"BDConnecting").raw == 0 { finish_action() }
+        }
+    }
+}
+
+@c_fn("bloodier_update")
+pub fn update_menu(owner: u64, _cmd: u64, menu: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, VirtualAPI, LightAPI, KeyboardAPI, MacLights } {
+            let root = QuartzRef { raw: menu }
+            let part = get_action(root).button
+            if part.op == CONTROLS {
+                if !busy() { build_menu(root, QuartzRef { raw: owner }, monitor_rows(part.display)) }
+                return
+            }
+            if busy() {
+                // Do not scan. A pending preview still needs its snapshot to
+                // revert. A chosen item also stays until its action starts.
+                let local = quartz_local()
+                DisplayAPI.set(local, root, quartz_key(c"BDTracking"))
+                if quartz_get(local, c"BDConnecting").raw != 0 {
+                    build_menu(root, QuartzRef { raw: owner }, [Row { depth: 0, title: "Connecting virtual screen…" }])
+                } else if UI.size(root) == 0 || quartz_get(local, c"BDDeadline").raw != 0 {
+                    build_menu(root, QuartzRef { raw: owner }, waiting_rows())
+                }
+                return
+            }
+            if quartz_get(quartz_local(), c"BDBuilding").raw != 0 { return }
+            DisplayAPI.set(quartz_local(), root, quartz_key(c"BDBuilding"))
+            defer DisplayAPI.remove(quartz_local(), quartz_key(c"BDBuilding"))
+            DisplayAPI.set(quartz_local(), root, quartz_key(c"BDTracking"))
+            let live = quartz_get(quartz_local(), c"BDStatus").raw != 0
+            if live { refresh_media() }
+            let software = live && (UI.flags(UI.event_class()) & 0x80000) != 0
+            build_menu(root, QuartzRef { raw: owner }, menu_rows(software))
+        }
+    }
+}
+
+@c_fn("bloodier_close")
+pub fn closed_menu(owner: u64, _cmd: u64, menu: u64) {
+    provide { UI, DisplayAPI } {
+        if get_action(QuartzRef { raw: menu }).button.op == CONTROLS { return }
+        DisplayAPI.remove(quartz_local(), quartz_key(c"BDTracking"))
+        // AppKit still needs the selected item when menuDidClose: fires.
+        UI.later(QuartzRef { raw: owner }, UI.sel(c"discardMenu:"), .Some(QuartzRef { raw: menu }), 0.0)
+    }
+}
+
+@c_fn("bloodier_discard")
+pub fn discard_menu(_owner: u64, _cmd: u64, menu: u64) {
+    provide { UI, DisplayAPI } {
+        if quartz_get(quartz_local(), c"BDTracking").raw == 0 {
+            UI.clear(QuartzRef { raw: menu })
+            if !busy() { DisplayAPI.remove(quartz_local(), quartz_key(c"BDQuartz")) }
+        }
+    }
+}
+
+priv fn waiting_rows() -> Vec<Row> {
+    [Row { depth: 0, title: "Finish the open dialog first", detail: "A display preview may be waiting for your answer." }]
+}
+
+// Brightness changes can post the same notification. Compare the screens.
+priv fn menu_outdated() -> bool needs { DisplayAPI } {
+    let n = platform_count()
+    if n == 0 { return false }
+    if quartz_online() != n.to_i64() { return true }
+    for i in 0..n {
+        let t = platform_tile(i)
+        if quartz_tile(t.id.to_u32()) != t { return true }
+    }
+    false
+}
+
+@c_fn("bloodier_screens")
+pub fn changed_screens(_owner: u64, _cmd: u64, _notice: u64) {
+    provide { std.Unsafe } {
+        provide { UI, LightAPI, DisplayAPI, MacLights } {
+            platform_refresh_dimming()
+            refresh_sleep()
+            recheck_keys(0.5)
+            // An open menu would offer IDs and positions that no longer exist.
+            let menu = quartz_get(quartz_local(), c"BDTracking")
+            if busy() || !menu_outdated() { return }
+            if menu.raw != 0 { UI.cancel(menu) }
+            else if quartz_get(quartz_local(), c"BDWelcome").raw != 0 { draw_welcome() }
+        }
+    }
+}
+
+@c_fn("bloodier_quit")
+pub fn quitting(_owner: u64, _cmd: u64, _notice: u64) {
+    provide { std.Unsafe } {
+        provide { UI, LightAPI, DisplayAPI, KeyboardAPI } {
+            stop_shortcuts()
+            stop_media()
+            platform_stop_dimming()
+            detach_virtual()
+            let _ = prevent_idle(.Some(false))
+        }
+    }
+}
+
+priv fn count_items(menu: QuartzRef) -> u64 needs { UI } {
+    let n = UI.size(menu).to_u64()
+    let total = n
+    for i in 0..n {
+        if UI.child(UI.item(menu, i.to_i64())) is .Some(child) { total += count_items(child) }
+    }
+    total
+}
+
+priv fn inspect_menu() -> u64 needs { UI, DisplayAPI } {
+    let owner = controller()
+    if owner.raw == 0 { return 0 }
+    let menu = new_menu(ns("BloodierDisplay"))
+    UI.invoke_update(owner, menu)
+    let total = count_items(menu)
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDTracking"))
+    total
+}
+
+priv fn run_app() -> u8 needs { UI, LightAPI, DisplayAPI, KeyboardAPI } {
+    let a = app()
+    let owner = controller()
+    if owner.raw == 0 { return 1 }
+    if !platform_prepare_dimming() { return 1 }
+    UI.delegate(a, .Some(owner))
+    let title = ns("BloodierDisplay")
+    let menu = new_menu(title)
+    UI.delegate(menu, .Some(owner))
+    DisplayAPI.set(quartz_local(), menu, quartz_key(c"BDMenu"))
+    let item = UI.status(UI.bar(UI.bar_class()), -1.0)
+    DisplayAPI.set(quartz_local(), item, quartz_key(c"BDStatus"))
+    let button = UI.button(item)
+    if UI.symbol(UI.image_class(), ns("display.2"), title) is .Some(symbol) {
+        UI.image(button, symbol)
+    } else { UI.title(button, ns("BD")) }
+    UI.tip(button, title)
+    UI.menu(item, menu)
+    start_shortcuts()
+    start_media()
+    refresh_sleep()
+    // macOS places the icon after launch. Wait, then say if it is hidden.
+    if setting(WELCOMED).is_empty() { UI.later(owner, UI.sel(c"openApp:"), .None, 0.6) }
+    UI.run(a)
+    0
+}

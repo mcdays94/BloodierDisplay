@@ -1,0 +1,78 @@
+namespace bloodier
+
+priv layer TrialPower(move reject: u32): SleepIO needs { std.sys.Stdio } {
+    fn acquire(display: bool) -> u32 {
+        let id = if display { 12u32 } else { 11u32 }
+        std.sys.Stdio.eprintln("create $id")
+        if id == reject { return 0 }
+        id
+    }
+
+    fn release(id: u32) -> bool {
+        std.sys.Stdio.eprintln("release $id")
+        id + 10 != reject
+    }
+}
+
+test "an uncertain display count never changes active or inactive sleep prevention" {
+    provide { std.sys.Stdio.Capture, TrialPower(0) } {
+        let pair = pack_assertions(11, 12)
+        assert sleep_change(pair, .None).tokens == pair
+        assert sleep_change(0, .None).tokens == 0
+        assert sleep_change(pair, .Some(true)).ok
+        assert sleep_change(0, .Some(false)).ok
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a rejected second assertion releases the first without reporting success" {
+    provide { std.sys.Stdio.Capture, TrialPower(12) } {
+        let result = sleep_change(0, .Some(true))
+        assert !result.ok && result.tokens == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "create 11\ncreate 12\nrelease 11\n"
+    }
+}
+
+test "a failed release retains only the live token and retry never double releases" {
+    provide { std.sys.Stdio.Capture } {
+        let pair = pack_assertions(11, 12)
+        provide { TrialPower(21) } {
+            let result = sleep_change(pair, .Some(false))
+            assert !result.ok && result.tokens == 11
+        }
+        provide { TrialPower(0) } {
+            let result = sleep_change(11, .Some(false))
+            assert result.ok && result.tokens == 0
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "release 11\nrelease 12\nrelease 11\n"
+    }
+}
+
+test "sleep prevention requires both assertions and does not recreate a live token" {
+    provide { std.sys.Stdio.Capture, TrialPower(0) } {
+        let result = sleep_change(11, .Some(true))
+        assert result.ok && result.tokens == pack_assertions(11, 12)
+        assert std.sys.Stdio.Capture.stderr_text()? == "create 12\n"
+    }
+}
+
+test "idle sleep is allowed by default and while the saved panel is absent" {
+    let current: Vec<str> = ["panel"]
+    assert !should_prevent("", current)
+    assert !should_prevent("other", current)
+    assert should_prevent("panel,other", current)
+    assert !should_prevent("panel,other", ["panel", "panel"])
+    assert should_prevent("panel,other", ["panel", "panel", "other"])
+    assert !should_prevent("panel", ["pan", ""])
+}
+
+test "global and per-display sleep rules toggle independently and clear together" {
+    let saved = changed_rules("", "panel")
+    assert saved == "panel"
+    let both = changed_rules(saved, "*")
+    assert should_prevent(both, [])
+    assert changed_rules(both, "*") == saved
+    assert changed_rules(both, "panel") == "*"
+    assert changed_rules(both, "") == ""
+    assert changed_rules(saved, "panel") == ""
+}

@@ -1,0 +1,90 @@
+namespace bloodier
+
+priv struct ModeWrite {
+    code: i32,
+    substitute: Option<Mode> = .None,
+}
+
+priv service Driver {
+    fn apply(display: u64, expected: Mode, target: Mode, session: bool) -> ModeWrite
+    fn confirm(label: str) -> bool
+}
+
+priv layer Quartz: Driver needs { DisplayAPI, UI } {
+    fn apply(display: u64, expected: Mode, target: Mode, session: bool) -> ModeWrite {
+        platform_change(display, expected, target, session)
+    }
+    fn confirm(label: str) -> bool { ask_keep(label) }
+}
+
+priv struct Outcome {
+    code: u8,
+    message: str,
+    unresolved: bool = false,
+}
+
+priv fn unresolved_preview(move reason: str) -> Outcome {
+    Outcome { code: 1, message: move reason, unresolved: true }
+}
+
+priv fn refused(move reason: str) -> Outcome {
+    Outcome { code: 1, message: move reason }
+}
+
+priv fn change_error(code: i32) -> str {
+    match code {
+        -1 => "The display or its mode changed. Refresh the list and try again.",
+        -2 => "Could not verify the new mode. Quit BloodierDisplay to release any preview.",
+        _ => "Quartz returned error $code.",
+    }
+}
+
+priv fn switch_mode(s: Screen, id: u64, dry_run: bool) -> Outcome needs { Driver } {
+    let blocked = blocked_reason(s.display)
+    if !blocked.is_empty() { return refused(move blocked) }
+    let .Some(target) = lookup(s.modes, id) else {
+        return refused("Unknown or ambiguous mode $id on display ${s.display.id}.")
+    }
+    if !selectable(target) { return refused("Mode $id is not usable for the desktop.") }
+    let original = s.display.current
+    if target == original { return Outcome { code: 0, message: "Already using ${summary(target)}." } }
+    let transition = "${s.display.name}: ${summary(original)} → ${summary(target)}"
+    if dry_run { return Outcome { code: 0, message: "Preview only: $transition" } }
+
+    // The preview belongs to this process. Only Keep can promote it to a
+    // login-session setting. No path requests a permanent configuration.
+    let display = s.display.id
+    let preview = Driver.apply(display, original, target, false)
+    if preview.code != 0 {
+        // Never promote a substitute. Applying with the observed timing as
+        // the precondition also protects a newer change from being undone.
+        if preview.substitute is .Some(actual) {
+            if quartz_same_mode(actual, original) ||
+               Driver.apply(display, actual, original, false).code == 0 {
+                return refused("Quartz did not apply that mode. The original mode is active.")
+            }
+        }
+        if preview.code == -2 { return unresolved_preview(change_error(preview.code)) }
+        return refused(change_error(preview.code))
+    }
+    let keep = Driver.confirm(transition)
+    if keep {
+        let saved = Driver.apply(display, target, target, true).code
+        if saved == 0 { return Outcome { code: 0, message: "Kept for this session: $transition" } }
+        let undo = Driver.apply(display, target, original, false).code
+        if undo != 0 {
+            return unresolved_preview("Could not keep or restore the mode. ${change_error(undo)}")
+        }
+        return refused("Restored the original mode. ${change_error(saved)}")
+    }
+    let undo = Driver.apply(display, target, original, false).code
+    if undo != 0 { return unresolved_preview("Could not restore the old mode. ${change_error(undo)}") }
+    Outcome { code: 3, message: "Reverted to ${summary(original)}." }
+}
+
+priv fn find_display(id: u64) -> Option<Screen> needs { DisplayAPI } {
+    for index in 0..platform_count() {
+        if platform_panel(index).id == id { return .Some(read_screen(index)) }
+    }
+    .None
+}

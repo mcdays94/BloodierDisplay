@@ -1,0 +1,25 @@
+namespace bloodier
+
+test "timing selectors never choose a nearby height, rate or density" {
+    let s = fixture()
+    assert exact_mode(s.modes, timing_query("1440x900").get()?) is .None
+    assert exact_mode(s.modes, timing_query("1440x900@59.94").get()?) is .None
+    assert exact_mode(s.modes, timing_query("1440x900@59.94:2x").get()?) == .Some(12)
+    assert exact_mode(s.modes, timing_query("1440x900:1x").get()?) == .Some(13)
+    assert exact_mode(s.modes, timing_query("1440x900@120").get()?) == .Some(11)
+    assert exact_mode(s.modes, timing_query("1440x900@60").get()?) is .None
+    assert exact_mode(s.modes, timing_query("1440x899@120").get()?) is .None
+    s.modes.push(mode_fixture(11, 90000))
+    assert exact_mode(s.modes, timing_query("1440x900@120").get()?) is .None
+}
+
+test "timing selectors preserve millihertz and only accept explicit arguments" {
+    assert parse_hz("59.9") == .Some(59900)
+    assert parse_hz("59.940") == .Some(59940)
+    assert parse_hz("60.001") == .Some(60001)
+    assert parse(["set", "7", "1024x643@60:2x", "--dry-run"]) ==
+        Command.Exact { display: 7, query: TimingQuery { width: 1024, height: 643, rate: .Some(60000), scale: 2 }, dry: true }
+    for bad in ["12x", "0x99", "2x2@", "2x2@9.", "2x2@60.0001", "2x2:3x", "2x2:", "2x2@@60", "2x2@-1"] {
+        assert parse(["set", "1", bad.clone()]) == Command.Invalid
+    }
+}

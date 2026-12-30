@@ -1,0 +1,340 @@
+namespace bloodier
+
+// The Mac's own brightness keys, off until the user asks for them. Keyboards
+// send them as F14 and F15, and the app claims those two like any shortcut, so
+// macOS asks for no permission. Unclaimed, F14 and F15 are macOS's own
+// brightness keys, which keeps the keys working after a crash.
+priv const MEDIA_KEYS: u64 = 8 // Follows the seven chords in shortcut.v1.
+priv const DIMMER_KEY: u64 = 8 // F14. KEY_COUNT + 1
+priv const BRIGHTER_KEY: u64 = 9 // F15.
+priv const REDIRECTED: str = "redirect.v1"
+priv const STILL: u64 = 100
+
+priv extern service KeyboardAPI {
+    fn client(allocator: u64) -> u64 = "IOHIDEventSystemClientCreateSimpleClient"
+    fn services(client: u64) -> u64 = "IOHIDEventSystemClientCopyServices"
+    fn conforms(service: QuartzRef, page: u32, usage: u32) -> u32 = "IOHIDServiceClientConformsTo"
+    fn read(service: QuartzRef, key: QuartzRef) -> u64 = "IOHIDServiceClientCopyProperty"
+    fn write(service: QuartzRef, key: QuartzRef, value: QuartzRef) -> u8 = "IOHIDServiceClientSetProperty"
+    fn is_down(source: i32, code: u16) -> u8 = "CGEventSourceKeyState"
+    fn session() -> u64 = "CGSessionCopyCurrentDictionary"
+    fn port(main: u32) -> u64 = "IONotificationPortCreate"
+    fn port_source(port: u64) -> u64 = "IONotificationPortGetRunLoopSource"
+    fn arrivals(port: u64, kind: std.ffi.CStr, filter: u64, callback: std.ffi.CFn<fn(u64, u32)>, info: u64, mut iterator: u32) -> i32 = "IOServiceAddMatchingNotification"
+    @c_symbol("bloodier_keyboard") fn arrival_fn() -> std.ffi.CFn<fn(u64, u32)>
+}
+
+// Built-in keyboards report the top case page, other Apple keyboards their own
+// page, and the rest the consumer page. The usage follows the page number.
+priv fn key_target(source: u64) -> u64 {
+    match source {
+        0xff00000005 | 0xff0100000021 | 0xc00000070 => 0x700000069, // F14
+        0xff00000004 | 0xff0100000020 | 0xc0000006f => 0x70000006a, // F15
+        _ => 0,
+    }
+}
+
+priv fn key_sources() -> Vec<u64> {
+    [0xff00000005, 0xff0100000021, 0xc00000070, 0xff00000004, 0xff0100000020, 0xc0000006f]
+}
+
+@derive(Copy, Eq)
+priv struct KeyPair { from: u64, to: u64 }
+
+// Keep every pair another app made, including one for a brightness key.
+priv fn redirect(pairs: [KeyPair], on: bool) -> Vec<KeyPair> {
+    let result = [p for p in pairs if key_target(p.from) == 0 || key_target(p.from) != p.to]
+    if !on { return move result }
+    for from in key_sources() {
+        let taken = false
+        for p in pairs { if p.from == from && p.to != key_target(from) { taken = true } }
+        if !taken { result.push(KeyPair { from, to: key_target(from) }) }
+    }
+    move result
+}
+
+priv fn read_pairs(service: QuartzRef) -> Vec<KeyPair> needs { KeyboardAPI, UI, DisplayAPI, LightAPI } {
+    let result: Vec<KeyPair> = []
+    let raw = KeyboardAPI.read(service, quartz_key(c"UserKeyMapping"))
+    if raw == 0 { return move result }
+    defer LightAPI.release(raw)
+    let list = QuartzRef { raw }
+    if !UI.is_kind(list, UI.list_class()) { return move result }
+    for i in 0..DisplayAPI.count(list) {
+        let entry = DisplayAPI.at(list, i)
+        let from = quartz_get(entry, c"HIDKeyboardModifierMappingSrc")
+        let to = quartz_get(entry, c"HIDKeyboardModifierMappingDst")
+        if from.raw != 0 && to.raw != 0 { result.push(KeyPair { from: UI.uint(from), to: UI.uint(to) }) }
+    }
+    move result
+}
+
+// Read the pairs back. macOS silently refuses a list that also remaps letters
+// or numbers, and then another app's list stays exactly as it was.
+priv fn write_pairs(service: QuartzRef, pairs: [KeyPair]) -> bool needs { KeyboardAPI, UI, DisplayAPI, LightAPI } {
+    let list = DisplayAPI.array(DisplayAPI.array_class())
+    for p in pairs {
+        let entry = DisplayAPI.dict(DisplayAPI.dict_class())
+        DisplayAPI.set(entry, UI.number(DisplayAPI.number_class(), p.from), quartz_key(c"HIDKeyboardModifierMappingSrc"))
+        DisplayAPI.set(entry, UI.number(DisplayAPI.number_class(), p.to), quartz_key(c"HIDKeyboardModifierMappingDst"))
+        DisplayAPI.append(list, entry)
+    }
+    KeyboardAPI.write(service, quartz_key(c"UserKeyMapping"), list) != 0 && read_pairs(service)[..] == pairs
+}
+
+// False if a connected keyboard did not take the change.
+priv fn redirect_keyboards(on: bool) -> bool needs { KeyboardAPI, UI, DisplayAPI, LightAPI } {
+    let client = KeyboardAPI.client(0)
+    if client == 0 { return false }
+    defer LightAPI.release(client)
+    let raw = KeyboardAPI.services(client)
+    if raw == 0 { return false }
+    defer LightAPI.release(raw)
+    let done = true
+    for i in 0..DisplayAPI.count(QuartzRef { raw }) {
+        let service = DisplayAPI.at(QuartzRef { raw }, i)
+        if KeyboardAPI.conforms(service, 1, 6) == 0 { continue } // Generic desktop, keyboard
+        let old = read_pairs(service)
+        let next = redirect(old, on)
+        if next[..] != old[..] && !write_pairs(service, next) { done = false }
+    }
+    done
+}
+
+// Presses that arrive during a slow monitor write add up to one change.
+// Twenty steps already cover the whole range.
+priv fn count_step(steps: u64, up: bool) -> u64 {
+    if up { std.num.min(steps + 1, STILL + 20) } else { std.num.max(steps - 1, STILL - 20) }
+}
+
+// Carbon reports a held key once. Repeat it at the user's own keyboard speed.
+priv fn held_steps(seconds: f64, delay: f64, interval: f64) -> u64 {
+    if seconds < delay || interval <= 0.0 { return 0 }
+    std.num.min(((seconds - delay) / interval).to_u64() + 1, 20)
+}
+
+// macOS already moves every panel it can adjust itself.
+priv fn macos_adjusts(d: u32) -> bool needs { LightAPI } {
+    if LightAPI.builtin(d) != 0 { return true }
+    let lib = LightAPI.open(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", 5)
+    if lib == 0 { return false }
+    defer { let _ = LightAPI.close(lib) }
+    let can = LightAPI.symbol(lib, c"DisplayServicesCanChangeBrightness")
+    can != 0 && LightAPI.can_change(can, d)
+}
+
+// Leave the keys alone until a screen needs them.
+priv fn needs_keys() -> bool needs { LightAPI, DisplayAPI } {
+    let screens = DisplayAPI.screens(DisplayAPI.screen_class())
+    for i in 0..DisplayAPI.count(screens) {
+        let d = screen_id(DisplayAPI.at(screens, i)).to_u32()
+        if d != 0 && LightAPI.active(d) != 0 && LightAPI.mirrored(d) == 0 && !virtual_id(d) && !macos_adjusts(d) {
+            return true
+        }
+    }
+    false
+}
+
+// Shortcuts do not reach apps on the lock screen. macOS gets the keys back.
+priv fn screen_locked() -> bool needs { KeyboardAPI, UI, DisplayAPI, LightAPI } {
+    let raw = KeyboardAPI.session()
+    if raw == 0 { return true }
+    defer LightAPI.release(raw)
+    let locked = quartz_get(QuartzRef { raw }, c"CGSSessionScreenIsLocked")
+    locked.raw != 0 && UI.uint(locked) != 0
+}
+
+priv fn queue_step(display: u64, up: bool) needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let waiting = quartz_get(local, c"BDSteps")
+    if waiting.raw != 0 {
+        let b = get_action(waiting).button
+        if b.display == display { keep_action(waiting, MenuAction { button: Button { value: count_step(b.value, up), ..b } }) }
+        return
+    }
+    if busy() || quartz_get(local, c"BDTracking").raw != 0 { return }
+    let sender = UI.auto(UI.create(UI.object_class()))
+    keep_action(sender, MenuAction { button: Button { op: LIGHT, display, value: count_step(STILL, up) } })
+    DisplayAPI.set(local, sender, quartz_key(c"BDSteps"))
+    UI.later(controller(), UI.sel(c"pressBrightness:"), .Some(sender), 0.0)
+}
+
+@c_fn("bloodier_press")
+pub fn press_brightness(_owner: u64, _cmd: u64, sender: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights } {
+            let b = get_action(QuartzRef { raw: sender }).button
+            DisplayAPI.remove(quartz_local(), quartz_key(c"BDSteps"))
+            if busy() { return }
+            start_action()
+            defer finish_action()
+            if b.op != LIGHT || b.value == STILL || platform_scan() <= 0 { return }
+            if !platform_valid(b.display) {
+                let _ = flash(b.display, PROBLEM, "Brightness", "Unavailable while this display is mirrored or inactive.")
+                return
+            }
+            let up = b.value > STILL
+            move_light(b.display, up, if up { b.value - STILL } else { STILL - b.value })
+        }
+    }
+}
+
+priv fn stop_holding() needs { UI, DisplayAPI } {
+    let timer = quartz_get(quartz_local(), c"BDHold")
+    if timer.raw == 0 { return }
+    UI.invalidate(timer)
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDHold"))
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDHoldStart"))
+}
+
+// A hold stays with the display its press started on.
+priv fn press_key(id: u64) needs { UI, DisplayAPI } {
+    let display = pointer_display()
+    if display == 0 { return }
+    stop_holding()
+    queue_step(display, id == BRIGHTER_KEY)
+    let sender = UI.auto(UI.create(UI.object_class()))
+    keep_action(sender, MenuAction { button: Button { op: id, display } })
+    let pace = std.num.max(UI.repeat_interval(UI.event_class()), 0.03)
+    let timer = UI.timer(UI.timer_class(), pace, controller(), UI.sel(c"holdKey:"), .Some(sender), true)
+    UI.add_timer(UI.run_loop(UI.loop_class()), timer, global_string(UI.default_mode()))
+    DisplayAPI.set(quartz_local(), timer, quartz_key(c"BDHold"))
+    DisplayAPI.set(quartz_local(), UI.date(UI.date_class(), 0.0), quartz_key(c"BDHoldStart"))
+}
+
+// Count from the clock, so a slow monitor does not make the level lag behind.
+@c_fn("bloodier_hold")
+pub fn hold_key(_owner: u64, _cmd: u64, timer: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, KeyboardAPI } {
+            let start = quartz_get(quartz_local(), c"BDHoldStart")
+            let .Some(sender) = UI.user_info(QuartzRef { raw: timer }) else { return }
+            let b = get_action(sender).button
+            // Combined session state, the same one the shortcut came from.
+            if start.raw == 0 || b.value >= 20 || KeyboardAPI.is_down(0, key_code(b.op).to_u16()) == 0 {
+                stop_holding()
+                return
+            }
+            let delay = UI.repeat_delay(UI.event_class())
+            let due = held_steps(-UI.remaining(start), delay, UI.repeat_interval(UI.event_class()))
+            if due <= b.value { return }
+            for _ in b.value..due { queue_step(b.display, b.op == BRIGHTER_KEY) }
+            keep_action(sender, MenuAction { button: Button { value: due, ..b } })
+        }
+    }
+}
+
+// Match the keys to the saved choice, the connected screens and the lock screen.
+// Claim F14 and F15 before any keyboard sends them.
+priv fn refresh_media() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
+    let local = quartz_local()
+    if key_choice(MEDIA_KEYS) != 1 || !needs_keys() || screen_locked() { stop_media(); return }
+    for id in DIMMER_KEY..=BRIGHTER_KEY {
+        if key_ref(id) == 0 { remember_key(id, reserve_key(id, 0)) }
+    }
+    let ready = key_ref(DIMMER_KEY) != 0 && key_ref(BRIGHTER_KEY) != 0
+    if ready && setting(REDIRECTED).is_empty() { ready = store_setting(REDIRECTED, "1") }
+    if ready && redirect_keyboards(true) { DisplayAPI.remove(local, quartz_key(c"BDKeysBlocked")); return }
+    stop_media()
+    DisplayAPI.set(local, DisplayAPI.boolean(DisplayAPI.number_class(), true), quartz_key(c"BDKeysBlocked"))
+}
+
+// The saved mark says the redirection is ours, also after a crash. Without it,
+// the same pairs belong to another app.
+priv fn stop_media() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
+    stop_holding()
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDKeysBlocked"))
+    if !setting(REDIRECTED).is_empty() && redirect_keyboards(false) { let _ = store_setting(REDIRECTED, "") }
+    for id in DIMMER_KEY..=BRIGHTER_KEY {
+        let ref = key_ref(id)
+        if ref != 0 { let _ = UI.unregister_key(ref); remember_key(id, 0) }
+    }
+}
+
+// Draining the iterator arms the next notice.
+priv fn drain_arrivals(iterator: u32) -> bool needs { LightAPI } {
+    let found = false
+    while true {
+        let node = LightAPI.next(iterator)
+        if node == 0 { break }
+        let _ = LightAPI.drop_io(node)
+        found = true
+    }
+    found
+}
+
+// A keyboard that connects later starts without the redirection.
+@c_fn("bloodier_keyboard")
+pub fn keyboard_arrived(_info: u64, iterator: u32) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI } { if drain_arrivals(iterator) { recheck_keys(1.0) } }
+    }
+}
+
+// Several notices often arrive together. One check covers them.
+priv fn recheck_keys(delay: f64) needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    if quartz_get(local, c"BDKeyCheck").raw != 0 { return }
+    DisplayAPI.set(local, DisplayAPI.boolean(DisplayAPI.number_class(), true), quartz_key(c"BDKeyCheck"))
+    UI.later(controller(), UI.sel(c"checkKeys:"), .None, delay)
+}
+
+// Both the lock screen notices and the delayed check above end here.
+@c_fn("bloodier_keys")
+pub fn check_keys(_owner: u64, _cmd: u64, notice: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, KeyboardAPI } {
+            if notice == 0 { DisplayAPI.remove(quartz_local(), quartz_key(c"BDKeyCheck")) }
+            refresh_media()
+        }
+    }
+}
+
+priv fn start_media() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
+    let centre = UI.notices(UI.notice_class())
+    for name in [c"com.apple.screenIsLocked", c"com.apple.screenIsUnlocked"] {
+        // Deliver at once. A menu bar app is rarely the active one.
+        UI.watch(centre, controller(), UI.sel(c"checkKeys:"), quartz_key(name), .None, 4)
+    }
+    let port = KeyboardAPI.port(0)
+    if port != 0 {
+        LightAPI.add_source(LightAPI.main_loop(), KeyboardAPI.port_source(port), backlight_mode(LightAPI.common_modes()))
+        let iterator = 0u32
+        let filter = LightAPI.matching(c"IOHIDEventService")
+        if KeyboardAPI.arrivals(port, c"IOServiceFirstMatch", filter, KeyboardAPI.arrival_fn(), 0, mut iterator) == 0 {
+            let _ = drain_arrivals(iterator)
+        }
+    }
+    refresh_media()
+}
+
+priv fn change_media(choice: u64) needs { UI, DisplayAPI, LightAPI, KeyboardAPI, ShortcutIO } {
+    if !ShortcutIO.save(MEDIA_KEYS, choice) {
+        explain(problem_title(SHORTCUT), "macOS did not save this choice.")
+        return
+    }
+    refresh_media()
+}
+
+// 0 off, 1 working, 2 no screen needs them, 3 blocked. Only the menu bar app
+// holds the keys, so the command line reports the saved choice.
+priv fn media_state() -> u64 needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    if key_choice(MEDIA_KEYS) != 1 { return 0 }
+    if quartz_get(local, c"BDStatus").raw == 0 || key_ref(DIMMER_KEY) != 0 { return 1 }
+    if quartz_get(local, c"BDKeysBlocked").raw != 0 { 3 } else { 2 }
+}
+
+priv fn media_rows(mut rows: Vec<Row>, state: u64, rival: str) {
+    let next = if state == 0 { 1u64 } else { 0u64 }
+    let item = button_row(1, "Use Mac Brightness Keys", Button { op: SHORTCUT, value: MEDIA_KEYS * 3 + next })
+    item.selected = state != 0
+    item.detail = match state {
+        2 => "macOS keeps them until you connect an external display.",
+        3 => "Unavailable, another app uses these keys.",
+        _ => if rival.is_empty() { "They adjust the display under the pointer." }
+             else { "$rival is also open and may answer them too." },
+    }
+    rows.push(move item)
+    rows.push(separator_row(1))
+}

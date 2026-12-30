@@ -1,0 +1,262 @@
+namespace bloodier
+
+// AppKit selectors and C entry points. Objects are borrowed unless the
+// selector creates one. UI callbacks and their snapshots stay on the main thread.
+@repr(C) @derive(Copy)
+priv struct Point { x: f64, y: f64 }
+
+@repr(C) @derive(Copy)
+priv struct MenuAction {
+    button: Button = Button { op: 0 },
+    placement: Placement = Placement { display: 0 },
+}
+
+@repr(C) @derive(Copy)
+priv struct KeyEvent { signature: u32, id: u32 }
+
+priv extern service UI {
+    fn preference(key: QuartzRef, domain: QuartzRef) -> Option<QuartzRef> = "CFPreferencesCopyAppValue"
+    fn write_pref(key: QuartzRef, value: Option<QuartzRef>, domain: QuartzRef) = "CFPreferencesSetAppValue"
+    fn sync(domain: QuartzRef) -> bool = "CFPreferencesAppSynchronize"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn find(name: std.ffi.CStr) -> u64 = "objc_lookUpClass"
+    fn subclass(base: QuartzRef, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn method(cls: u64, sel: u64, imp: u64, signature: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register(cls: u64) = "objc_registerClassPair"
+    fn dispose(cls: u64) = "objc_disposeClassPair"
+    fn release(obj: QuartzRef) = "objc_release"
+    fn associate(owner: QuartzRef, key: u64, obj: u64, policy: u64) = "objc_setAssociatedObject"
+    fn associated(owner: QuartzRef, key: u64) -> u64 = "objc_getAssociatedObject"
+    @c_symbol("bloodier_update") fn update_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_connected") fn connected_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_close") fn close_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_discard") fn discard_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_select") fn select_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_apply") fn apply_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_slider") fn slider_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_screens") fn screens_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_quit") fn quit_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_timeout") fn timeout_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_tick") fn tick_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_present") fn present_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_drag") fn drag_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_fade") fn fade_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_press") fn press_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_keys") fn keys_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_hold") fn hold_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_open") fn open_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_reopen") fn reopen_fn() -> std.ffi.CFn<fn(u64, u64, u64, u8) -> u8>
+
+    @objc_class("NSObject") fn object_class() -> QuartzRef
+    @objc("alloc") fn alloc(cls: QuartzRef) -> QuartzRef
+    @objc("new") fn create(cls: QuartzRef) -> QuartzRef
+    @objc("autorelease") fn auto(obj: QuartzRef) -> QuartzRef
+    @objc("initWithBytes:length:encoding:") fn init_text(obj: QuartzRef, @ptr bytes: [u8], length: u64, encoding: u64) -> QuartzRef
+    @objc("isKindOfClass:") fn is_kind(obj: QuartzRef, cls: QuartzRef) -> bool
+    @objc("length") fn length(obj: QuartzRef) -> u64
+    @objc("dataWithBytes:length:") fn data(cls: QuartzRef, value: MenuAction, size: u64) -> QuartzRef
+    @objc("getBytes:length:") fn read(data: QuartzRef, mut value: MenuAction, size: u64)
+    @objc("numberWithUnsignedLongLong:") fn number(cls: QuartzRef, n: u64) -> QuartzRef
+    @objc("unsignedLongLongValue") fn uint(obj: QuartzRef) -> u64
+    @objc("performSelector:withObject:afterDelay:") fn later(obj: QuartzRef, action: u64, sender: Option<QuartzRef>, delay: f64)
+
+    @objc_class("NSApplication") fn application_class() -> QuartzRef
+    @objc("sharedApplication") fn shared(cls: QuartzRef) -> QuartzRef
+    @objc("setActivationPolicy:") fn policy(app: QuartzRef, policy: i64) -> bool
+    @objc("activate") fn activate(app: QuartzRef)
+    @objc("activateIgnoringOtherApps:") fn insist(app: QuartzRef, yes: bool)
+    @objc("finishLaunching") fn finish_launch(app: QuartzRef)
+    @objc("screen") fn screen(window: QuartzRef) -> Option<QuartzRef>
+    @objc("setFrameOrigin:") fn origin(window: QuartzRef, move p: Point)
+    @objc("makeKeyAndOrderFront:") fn focus(window: QuartzRef, sender: Option<QuartzRef>)
+    @c_symbol("bloodier_cancel_key") fn cancel_key_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> u8>
+    @objc("run") fn run(app: QuartzRef)
+    @objc("setDelegate:") fn delegate(obj: QuartzRef, target: Option<QuartzRef>)
+    @objc_class("NSAlert") fn alert_class() -> QuartzRef
+    @objc("setMessageText:") fn message(alert: QuartzRef, label: QuartzRef)
+    @objc("setInformativeText:") fn info(alert: QuartzRef, label: QuartzRef)
+    @objc("addButtonWithTitle:") fn add_button(alert: QuartzRef, label: QuartzRef) -> QuartzRef
+    @objc("setAccessoryView:") fn accessory(alert: QuartzRef, view: QuartzRef)
+    @objc("runModal") fn modal(alert: QuartzRef) -> i64
+    @objc("abortModal") fn abort(app: QuartzRef)
+    @objc_class("NSTimer") fn timer_class() -> QuartzRef
+    @objc("timerWithTimeInterval:target:selector:userInfo:repeats:") fn timer(cls: QuartzRef, delay: f64, target: QuartzRef, sel: u64, info: Option<QuartzRef>, repeats: bool) -> QuartzRef
+    @objc("invalidate") fn invalidate(timer: QuartzRef)
+    @objc("userInfo") fn user_info(timer: QuartzRef) -> Option<QuartzRef>
+    @objc_class("NSRunLoop") fn loop_class() -> QuartzRef
+    @objc("mainRunLoop") fn run_loop(cls: QuartzRef) -> QuartzRef
+    @objc("addTimer:forMode:") fn add_timer(run_loop: QuartzRef, timer: QuartzRef, mode: QuartzRef)
+    @objc_class("NSDate") fn date_class() -> QuartzRef
+    @objc("dateWithTimeIntervalSinceNow:") fn date(cls: QuartzRef, seconds: f64) -> QuartzRef
+    @objc("timeIntervalSinceNow") fn remaining(date: QuartzRef) -> f64
+    @objc("runUntilDate:") fn until(run_loop: QuartzRef, date: QuartzRef)
+    @c_symbol("NSModalPanelRunLoopMode") fn modal_mode() -> std.ffi.Ptr<u64>
+    @c_symbol("NSDefaultRunLoopMode") fn default_mode() -> std.ffi.Ptr<u64>
+    @c_symbol("NSEventTrackingRunLoopMode") fn tracking_mode() -> std.ffi.Ptr<u64>
+    fn copy_symbol(mut out: u64, address: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
+
+    @objc_class("NSStatusBar") fn bar_class() -> QuartzRef
+    @objc("systemStatusBar") fn bar(cls: QuartzRef) -> QuartzRef
+    @objc("statusItemWithLength:") fn status(bar: QuartzRef, width: f64) -> QuartzRef
+    @objc("button") fn button(item: QuartzRef) -> QuartzRef
+    @objc("setMenu:") fn menu(item: QuartzRef, menu: QuartzRef)
+    @objc_class("NSImage") fn image_class() -> QuartzRef
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(cls: QuartzRef, name: QuartzRef, label: QuartzRef) -> Option<QuartzRef>
+    @objc("setImage:") fn image(button: QuartzRef, image: QuartzRef)
+    @objc("setTitle:") fn title(item: QuartzRef, title: QuartzRef)
+    @objc("setToolTip:") fn tip(item: QuartzRef, title: QuartzRef)
+    @objc_class("NSMenu") fn menu_class() -> QuartzRef
+    @objc_class("NSMenuItem") fn item_class() -> QuartzRef
+    @objc("initWithTitle:") fn init_menu(obj: QuartzRef, title: QuartzRef) -> QuartzRef
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(obj: QuartzRef, title: QuartzRef, action: u64, key: QuartzRef) -> QuartzRef
+    @objc("setAutoenablesItems:") fn autoenable(menu: QuartzRef, yes: bool)
+    @objc("menuNeedsUpdate:") fn invoke_update(owner: QuartzRef, menu: QuartzRef)
+    @objc("removeAllItems") fn clear(menu: QuartzRef)
+    @objc("separatorItem") fn separator(cls: QuartzRef) -> QuartzRef
+    @objc("sectionHeaderWithTitle:") fn heading(cls: QuartzRef, title: QuartzRef) -> QuartzRef
+    @objc("setSubtitle:") fn subtitle(item: QuartzRef, label: QuartzRef)
+    @objc("addItem:") fn add(menu: QuartzRef, item: QuartzRef)
+    @objc("setSubmenu:") fn submenu(item: QuartzRef, menu: QuartzRef)
+    @objc("setTarget:") fn target(item: QuartzRef, target: QuartzRef)
+    @objc("setState:") fn state(item: QuartzRef, n: i64)
+    @objc("setEnabled:") fn enable(item: QuartzRef, yes: bool)
+    @objc("setView:") fn view(item: QuartzRef, view: QuartzRef)
+    @objc("numberOfItems") fn size(menu: QuartzRef) -> i64
+    @objc("itemAtIndex:") fn item(menu: QuartzRef, index: i64) -> QuartzRef
+    @objc("submenu") fn child(item: QuartzRef) -> Option<QuartzRef>
+    @objc("cancelTracking") fn cancel(menu: QuartzRef)
+    @objc_class("NSEvent") fn event_class() -> QuartzRef
+    @objc("modifierFlags") fn flags(event: QuartzRef) -> u64
+    @objc("mouseLocation") fn pointer(cls: QuartzRef) -> Point
+    @objc("locationInWindow") fn location(event: QuartzRef) -> Point
+    @objc("convertPoint:fromView:") fn convert(view: QuartzRef, move point: Point, from: Option<QuartzRef>) -> Point
+    @objc("type") fn event_type(event: QuartzRef) -> u64
+    @objc("keyCode") fn key_code(event: QuartzRef) -> u16
+    @objc("window") fn window(view: QuartzRef) -> Option<QuartzRef>
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(window: QuartzRef, mask: u64, date: QuartzRef, mode: QuartzRef, dequeue: bool) -> Option<QuartzRef>
+
+    @objc_class("NSView") fn view_class() -> QuartzRef
+    @objc("initWithFrame:") fn init_view(obj: QuartzRef, move frame: QuartzRect) -> QuartzRef
+    @objc("addSubview:") fn append(view: QuartzRef, child: QuartzRef)
+    @objc("superview") fn parent(view: QuartzRef) -> Option<QuartzRef>
+    @objc("subviews") fn children(view: QuartzRef) -> QuartzRef
+    @objc("setFrame:") fn frame(view: QuartzRef, move frame: QuartzRect)
+    @objc("frame") fn bounds(view: QuartzRef) -> QuartzRect
+    @objc("setAutoresizingMask:") fn resize(view: QuartzRef, mask: u64)
+    @objc("setAccessibilityLabel:") fn accessibility(view: QuartzRef, label: QuartzRef)
+    @objc("setAccessibilityElement:") fn accessible(view: QuartzRef, yes: bool)
+    @objc("setAccessibilityRole:") fn role(view: QuartzRef, role: QuartzRef)
+    @objc("setAccessibilityIdentifier:") fn identifier(obj: QuartzRef, id: QuartzRef)
+    @objc("displayIfNeeded") fn draw(view: QuartzRef)
+    @objc("setWantsLayer:") fn wants_layer(view: QuartzRef, yes: bool)
+    @objc("layer") fn layer_ref(view: QuartzRef) -> QuartzRef
+    @objc("setCornerRadius:") fn radius(layer: QuartzRef, radius: f64)
+    @objc("setBorderWidth:") fn border(layer: QuartzRef, width: f64)
+    @objc("setBorderColor:") fn stroke(layer: QuartzRef, color: u64)
+    @objc("setBackgroundColor:") fn fill(layer: QuartzRef, color: u64)
+    @objc("CGColor") fn cg(color: QuartzRef) -> u64
+    @objc("colorWithAlphaComponent:") fn alpha(color: QuartzRef, alpha: f64) -> QuartzRef
+    @objc_class("NSColor") fn color_class() -> QuartzRef
+    @objc("controlAccentColor") fn accent(cls: QuartzRef) -> QuartzRef
+    @objc("secondaryLabelColor") fn secondary(cls: QuartzRef) -> QuartzRef
+    @objc("whiteColor") fn white(cls: QuartzRef) -> QuartzRef
+    @objc("blackColor") fn black(cls: QuartzRef) -> QuartzRef
+    @objc_class("NSTextField") fn label_class() -> QuartzRef
+    @objc("labelWithString:") fn label(cls: QuartzRef, label: QuartzRef) -> QuartzRef
+    @objc("setStringValue:") fn text(field: QuartzRef, label: QuartzRef)
+    @objc("setAlignment:") fn align(field: QuartzRef, mode: i64)
+    @objc("setTextColor:") fn color(field: QuartzRef, color: QuartzRef)
+    @objc("setFont:") fn font(field: QuartzRef, font: QuartzRef)
+    @objc("sizeToFit") fn fit(field: QuartzRef)
+    @objc("setLineBreakMode:") fn shorten(field: QuartzRef, mode: u64)
+    @objc_class("NSFont") fn font_class() -> QuartzRef
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digits(cls: QuartzRef, size: f64, weight: f64) -> QuartzRef
+    @objc_class("NSSlider") fn slider_class() -> QuartzRef
+    @objc("sliderWithValue:minValue:maxValue:target:action:") fn slider(cls: QuartzRef, n: f64, low: f64, high: f64, target: QuartzRef, action: u64) -> QuartzRef
+    @objc("setContinuous:") fn continuous(slider: QuartzRef, yes: bool)
+    @objc("integerValue") fn value(slider: QuartzRef) -> i64
+    @objc("setIntegerValue:") fn set_value(slider: QuartzRef, value: i64)
+
+    @objc_class("NSPanel") fn panel_class() -> QuartzRef
+    @objc("initWithContentRect:styleMask:backing:defer:") fn panel(obj: QuartzRef, move box: QuartzRect, style: u64, backing: u64, deferred: bool) -> Option<QuartzRef>
+    @objc("setReleasedWhenClosed:") fn release_on_close(obj: QuartzRef, yes: bool)
+    @objc("setIgnoresMouseEvents:") fn ignore(obj: QuartzRef, yes: bool)
+    @objc("setHidesOnDeactivate:") fn hides(obj: QuartzRef, yes: bool)
+    @objc("setLevel:") fn level(obj: QuartzRef, n: i64)
+    @objc("setCollectionBehavior:") fn behavior(obj: QuartzRef, mask: u64)
+    @objc("setOpaque:") fn opaque(obj: QuartzRef, yes: bool)
+    @objc("setBackgroundColor:") fn background(obj: QuartzRef, color: QuartzRef)
+    @objc("contentView") fn content(obj: QuartzRef) -> QuartzRef
+    @objc("orderOut:") fn hide(obj: QuartzRef, sender: Option<QuartzRef>)
+    @objc("orderFrontRegardless") fn front(obj: QuartzRef)
+    @objc("visibleFrame") fn visible(screen: QuartzRef) -> QuartzRect
+
+    @objc("setAnimationBehavior:") fn animation(window: QuartzRef, kind: i64)
+    @objc("setAlphaValue:") fn opacity(window: QuartzRef, value: f64)
+    @objc("animator") fn animator(obj: QuartzRef) -> QuartzRef
+    @objc_class("NSAnimationContext") fn motion_class() -> QuartzRef
+    @objc("currentContext") fn motion(cls: QuartzRef) -> QuartzRef
+    @objc("beginGrouping") fn begin_group(cls: QuartzRef)
+    @objc("endGrouping") fn end_group(cls: QuartzRef)
+    @objc("setDuration:") fn duration(context: QuartzRef, seconds: f64)
+    @objc_class("NSWorkspace") fn workspace_class() -> QuartzRef
+    @objc("sharedWorkspace") fn workspace(cls: QuartzRef) -> QuartzRef
+    @objc("accessibilityDisplayShouldReduceMotion") fn reduce_motion(workspace: QuartzRef) -> bool
+    @objc_class("NSAppearance") fn appearance_class() -> QuartzRef
+    @objc("appearanceNamed:") fn appearance_named(cls: QuartzRef, name: QuartzRef) -> QuartzRef
+    @objc("setAppearance:") fn appearance(window: QuartzRef, appearance: QuartzRef)
+    @c_symbol("NSAppearanceNameDarkAqua") fn dark() -> std.ffi.Ptr<u64>
+    @objc_class("NSVisualEffectView") fn glass_class() -> QuartzRef
+    @objc("setMaterial:") fn material(view: QuartzRef, kind: i64)
+    @objc("setMasksToBounds:") fn clip(layer: QuartzRef, yes: bool)
+    @objc("clearColor") fn clear_color(cls: QuartzRef) -> QuartzRef
+    @objc_class("NSImageView") fn image_view_class() -> QuartzRef
+    @objc("setContentTintColor:") fn tint(view: QuartzRef, color: QuartzRef)
+    @objc_class("NSImageSymbolConfiguration") fn symbol_style_class() -> QuartzRef
+    @objc("configurationWithPointSize:weight:") fn symbol_size(cls: QuartzRef, size: f64, weight: f64) -> QuartzRef
+    @objc("setSymbolConfiguration:") fn symbol_style(view: QuartzRef, style: QuartzRef)
+
+    @c_symbol("bloodier_hotkey") fn hotkey_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    fn event_target() -> u64 = "GetApplicationEventTarget"
+    fn handler(target: u64, callback: std.ffi.CFn<fn(u64, u64, u64) -> i32>, count: u32, spec: KeyEvent, info: u64, mut handler: u64) -> i32 = "InstallEventHandler"
+    fn remove_handler(handler: u64) -> i32 = "RemoveEventHandler"
+    fn register_key(code: u32, modifiers: u32, move key: KeyEvent, target: u64, options: u32, mut ref: u64) -> i32 = "RegisterEventHotKey"
+    fn unregister_key(ref: u64) -> i32 = "UnregisterEventHotKey"
+    fn key_data(event: u64, name: u32, kind: u32, actual: u64, size: u32, length: u64, mut result: KeyEvent) -> i32 = "GetEventParameter"
+
+    @objc_class("NSDistributedNotificationCenter") fn notice_class() -> QuartzRef
+    @objc("defaultCenter") fn notices(cls: QuartzRef) -> QuartzRef
+    @objc("addObserver:selector:name:object:suspensionBehavior:") fn watch(centre: QuartzRef, owner: QuartzRef, action: u64, name: QuartzRef, from: Option<QuartzRef>, delivery: u64)
+    @objc("keyRepeatDelay") fn repeat_delay(cls: QuartzRef) -> f64
+    @objc("keyRepeatInterval") fn repeat_interval(cls: QuartzRef) -> f64
+    @objc_class("NSArray") fn list_class() -> QuartzRef
+
+    @objc_class("NSWindow") fn window_class() -> QuartzRef
+    @objc("setContentView:") fn set_page(window: QuartzRef, view: QuartzRef)
+    @objc("setContentSize:") fn set_size(window: QuartzRef, move size: Point)
+    @objc("setTitleVisibility:") fn title_shown(window: QuartzRef, mode: i64)
+    @objc("setTitlebarAppearsTransparent:") fn clear_bar(window: QuartzRef, yes: bool)
+    @objc("setMovableByWindowBackground:") fn drag_anywhere(window: QuartzRef, yes: bool)
+    @objc("applicationIconImage") fn app_icon(app: QuartzRef) -> QuartzRef
+    @objc("systemGreenColor") fn green(cls: QuartzRef) -> QuartzRef
+    @objc("systemOrangeColor") fn orange(cls: QuartzRef) -> QuartzRef
+    @objc_class("NSBox") fn box_class() -> QuartzRef
+    @objc("setBoxType:") fn box_type(view: QuartzRef, kind: u64)
+    @objc_class("NSSwitch") fn switch_class() -> QuartzRef
+    @objc_class("NSButton") fn button_class() -> QuartzRef
+    @objc("buttonWithTitle:target:action:") fn push(cls: QuartzRef, title: QuartzRef, target: QuartzRef, action: u64) -> QuartzRef
+    @objc("setKeyEquivalent:") fn key(button: QuartzRef, key: QuartzRef)
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn popup(menu: QuartzRef, item: Option<QuartzRef>, move at: Point, view: Option<QuartzRef>) -> bool
+    @objc_class("NSRunningApplication") fn running_class() -> QuartzRef
+    @objc("runningApplicationsWithBundleIdentifier:") fn running(cls: QuartzRef, id: QuartzRef) -> QuartzRef
+    @objc("terminate") fn quit(app: QuartzRef) -> bool
+    @objc_class("NSUserDefaults") fn defaults_class() -> QuartzRef
+    @objc("standardUserDefaults") fn defaults(cls: QuartzRef) -> QuartzRef
+    @objc("removePersistentDomainForName:") fn forget(defaults: QuartzRef, domain: QuartzRef)
+    @objc_class("SMAppService") fn login_class() -> QuartzRef
+    @objc("mainAppService") fn login_item(cls: QuartzRef) -> QuartzRef
+    @objc("status") fn login_status(item: QuartzRef) -> i64
+    @objc("registerAndReturnError:") fn add_login(item: QuartzRef, problem: u64) -> bool
+    @objc("unregisterAndReturnError:") fn remove_login(item: QuartzRef, problem: u64) -> bool
+    @objc("openSystemSettingsLoginItems") fn login_settings(cls: QuartzRef)
+}

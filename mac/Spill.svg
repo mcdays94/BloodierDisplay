@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" role="img" aria-label="Spill">
+  <defs><linearGradient id="coal" x2="0.28" y2="1"><stop stop-color="#292227"/><stop offset=".46" stop-color="#110e12"/><stop offset="1" stop-color="#09070a"/></linearGradient>
+    <linearGradient id="edge" x2=".28" y2="1"><stop stop-color="#5a494f"/><stop offset=".45" stop-color="#2c2026"/><stop offset="1" stop-color="#140f12"/></linearGradient>
+    <linearGradient id="nickel" x2=".17" y2="1"><stop stop-color="#fff3ec"/><stop offset=".28" stop-color="#e6d9d9"/><stop offset=".73" stop-color="#97838a"/><stop offset="1" stop-color="#dac2be"/></linearGradient>
+    <linearGradient id="foot" x2="0" y2="1"><stop stop-color="#36272c"/><stop offset=".42" stop-color="#78676e"/><stop offset=".84" stop-color="#c5adb3"/><stop offset=".91" stop-color="#fff3ec"/><stop offset="1" stop-color="#907b80"/></linearGradient>
+    <linearGradient id="plasma" x1="0" y1="0" x2=".38" y2="1"><stop stop-color="#ff5c69"/><stop offset=".3" stop-color="#ff1739"/><stop offset=".65" stop-color="#dc092c"/><stop offset=".9" stop-color="#a30321"/><stop offset="1" stop-color="#fc1130"/></linearGradient></defs>
+  <rect x="12" y="12" width="232" height="232" rx="53" fill="url(#coal)" stroke="url(#edge)" stroke-width="2"/>
+  <path d="M112 172H144V190C144 200 151 201 161 204Q165 205 165 208V209H91V208Q91 205 95 204C105 201 112 200 112 190Z" fill="url(#foot)"/>
+  <rect x="32" y="49" width="192" height="128" rx="17" fill="url(#nickel)"/>
+  <rect x="38" y="55" width="180" height="115" rx="12" fill="#390414"/>
+  <path fill="url(#plasma)" d="M51 58H205Q215 58 215 68V155Q215 166 206 166H203C194 166 197 181 190 181C181 181 190 167 177 167C165 167 178 199 164 199C150 199 166 163 145 163C136 163 129 168 115 165C97 161 108 186 98 186C86 186 99 166 86 166C69 166 88 213 69 213C48 213 72 163 53 166Q41 167 41 155V68Q41 58 51 58Z"/>
+  <path d="M42 110V70Q42 59 52 59H203Q211 59 213 65C151 60 90 98 42 110Z" fill="#ffb5a9" opacity=".14"/>
+  <path d="M46 81V70Q46 63 54 63H91M65 198Q64 205 68 206M160 186V191M95 177V180" fill="none" stroke="#ffd3c9" stroke-linecap="round" stroke-width="3" opacity=".74"/>
+  <path d="M125 79Q128 74 131 79L151 113A27 27 0 1 1 105 113Z" fill="#180b10" stroke="#ff5364" stroke-width="1.5"/>
+  <path d="M108 121Q114 111 120 118Q127 127 136 120Q147 113 149 126A21 21 0 0 1 107 126Z" fill="#330b16"/>
+  <path d="M107 129Q109 140 119 144" fill="none" stroke="#712131" stroke-width="2.5" stroke-linecap="round"/>
+</svg>
