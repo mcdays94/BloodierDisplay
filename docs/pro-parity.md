@@ -1,4 +1,4 @@
-# BloodierDisplay Pro Parity Checks
+# Pro checklist
 
 The [BetterDisplay comparison](https://betterdisplay.pro/guide/licensing/free-and-pro-features/) lists 43 rows marked Pro on 29 December 2026. Some rows cover multiple actions. The table maps the paid rows, not a feature-completion percentage. A paid control can be available in the vendor's 14-day trial. A working CLI alone does not establish access to Pro actions.
 
@@ -20,7 +20,7 @@ The [comparison notes](https://betterdisplay.pro/guide/licensing/free-and-pro-fe
 
 Partial means a narrower path exists. Absent means the [menu](../src/menu.blood), [commands](../src/main.blood) and [platform bindings](../package.blood) lack the corresponding operation. Checkboxes track full end-to-end coverage. A test of one operation does not complete a row.
 
-For a device check, record build, macOS version, Mac model, panel, connection and observed result on [macOS 26 and 27](parity.md#bloodierdisplay-parity-tracker). Follow the [test rules](../CONTRIBUTING.md#before-submitting). Omit identifiers and personal paths. Test permission denial and revocation separately from missing hardware. Keep simulated results and dry runs separate from physical changes.
+For a device check, record build, macOS version, Mac model, panel, connection and observed result in the [test log](testing.md). Follow the [test rules](../CONTRIBUTING.md#before-submitting). Omit identifiers and personal paths. Test permission denial and revocation separately from missing hardware. Keep simulated results and dry runs separate from physical changes.
 
 ## Modes and display configuration
 
@@ -48,7 +48,7 @@ Guide to check: [brightness](https://betterdisplay.pro/guide/interface-reference
 
 - [ ] Partial. [Brightness](../src/brightness.blood) selects a method. The menu app's [overlay](../src/backlight_dimming.blood) stops at 10%. Combined range, gamma and blackout are absent. Cross the hardware minimum in both directions without a jump. Check recovery from gamma dimming and blackout. A failed hardware write must not add another dimmer.
 - [ ] Absent. Compare calibrated luminance before, during and after a boost on Apple XDR and third-party HDR panels separately. Check an SDR-only display rejects the boost. Verify brightness and colour after disable and wake.
-- [ ] Partial. The [Apple silicon DDC path](../src/backlight.blood) permits luminance, [contrast and input](../src/monitor.blood), VCP 0x10, 0x12 and 0x60. An input change has only been simulated. On a uniquely matched external panel, test an input change, RGB gains, speaker level, power and custom VCP controls individually. Verify the panel response. Repeat through HDMI, a dock and a blocked adapter. Treat Intel and DisplayLink as separate unknowns. Never redirect a failed request to another monitor.
+- [ ] Partial. The [Apple silicon DDC path](../src/backlight.blood) permits luminance, [contrast and input](../src/monitor.blood), VCP 0x10, 0x12 and 0x60. Input changes worked on one Dell over HDMI. On a uniquely matched external panel, test RGB gains, speaker level, power and custom VCP controls individually. Verify the panel response. Repeat through HDMI, a dock and a blocked adapter. Treat Intel and DisplayLink as separate unknowns. Never redirect a failed request to another monitor.
 - [ ] Absent. On a display and link with known signal options, verify encoding, depth, range and chroma at the receiver. Switch SDR to HDR and back. Check the correct profile, preset and favourites return for each mode.
 - [ ] Absent. Use a colour chart and grid to check retouching, 3D LUTs, sharpening and geometry one at a time. Bypass each adjustment and compare with the original.
 - [ ] Absent. Test HDMI-CEC separately from network remotes. For each applicable LG, Samsung, Philips or Yamaha device, verify pairing where required, command targeting, event actions, refusal and timeout. Confirm the other receiver stays unchanged.

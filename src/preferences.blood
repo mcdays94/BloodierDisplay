@@ -21,10 +21,13 @@ priv fn button_row(depth: u64, move title: str, action: Button) -> Row {
     Row { depth, title: move title, kind: "button", display: action.display, button: .Some(action) }
 }
 
-// Use an explicit domain so the CLI and bundle share settings without
-// a helper or a directory scan. A read never creates a preference.
+// Matches CFBundleIdentifier. An explicit domain lets the CLI and bundle
+// share settings without a helper or a directory scan.
+priv const APP_ID: std.ffi.CStr = c"io.github.mcdays94.bloodierdisplay"
+
+// A read never creates a preference.
 priv fn setting(key: str) -> str needs { DisplayAPI, UI } {
-    let domain = quartz_key(c"local.bloodierdisplay.app")
+    let domain = quartz_key(APP_ID)
     let .Some(value) = UI.preference(ns(key), domain) else { return "" }
     defer DisplayAPI.release(value)
     if !UI.is_kind(value, DisplayAPI.string_class()) || UI.length(value) > 1024 { return "" }
@@ -32,7 +35,7 @@ priv fn setting(key: str) -> str needs { DisplayAPI, UI } {
 }
 
 priv fn store_setting(key: str, value: str) -> bool needs { DisplayAPI, UI } {
-    let domain = quartz_key(c"local.bloodierdisplay.app")
+    let domain = quartz_key(APP_ID)
     if value.is_empty() { UI.write_pref(ns(key), .None, domain) }
     else { UI.write_pref(ns(key), .Some(ns(value)), domain) }
     UI.sync(domain)

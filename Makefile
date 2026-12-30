@@ -1,5 +1,6 @@
 BLOOD ?= blood
-export BLOOD_TOOLCHAIN_AUTO := 0
+# Lets Blood download the version package.blood pins. Set to 0 to refuse.
+export BLOOD_TOOLCHAIN_AUTO ?= 1
 export MACOSX_DEPLOYMENT_TARGET := 15.0
 APP := target/BloodierDisplay.app
 BIN := $(APP)/Contents/MacOS/bloodier
@@ -7,7 +8,7 @@ ICON := $(APP)/Contents/Resources/Spill.icns
 SET := target/Spill.iconset
 PNGCRUSH := $(shell xcrun --find pngcrush 2>/dev/null)
 
-.PHONY: all check test build verify measure
+.PHONY: all check test build verify package measure
 all: build
 
 check:
@@ -51,6 +52,12 @@ verify: check test build
 		iconutil -c iconset $(ICON) -o "$$dir/readback.iconset"; \
 		for file in $(SET)/*.png; do test -s "$$dir/readback.iconset/$${file##*/}"; done
 	cd tests && BLOOD_NO_VERDICT_CACHE=1 $(BLOOD) test --show-output
+
+package: verify
+	@set -e; version=$$(plutil -extract CFBundleShortVersionString raw $(APP)/Contents/Info.plist); \
+		zip="BloodierDisplay-$$version.zip"; rm -f "target/$$zip"; \
+		ditto -c -k --keepParent $(APP) "target/$$zip"; \
+		cd target; shasum -a 256 "$$zip" | tee "$$zip.sha256"
 
 measure: build
 	stat -f '%z bytes  %N' $(BIN) $(ICON)

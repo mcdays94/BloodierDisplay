@@ -1,6 +1,27 @@
 # Contributing to BloodierDisplay
 
-The app, platform bindings, tests and icon packer use Blood 0.0.23. Keep the app free of handwritten foreign-language sources and third-party runtimes. List individual framework symbols in [package.blood](package.blood). Keep build-only permissions out of the application.
+## Report a monitor
+
+A result from a monitor I don't have helps more than most code. Use the [issue form](../../issues/new/choose) and say what worked as well as what didn't.
+
+## Build
+
+Install [Blood](https://blood-lang.org/) and Apple's command line tools, then:
+
+```sh
+make build    # target/BloodierDisplay.app
+make test     # simulated and offscreen tests, no attached display needed
+make verify   # everything above, lint, and read-only checks on your displays
+make package  # a zip and its checksum, for a release
+```
+
+The project pins Blood 0.0.28. If you have another version, `make` lets Blood download that one, about 130 MB. Set `BLOOD_TOOLCHAIN_AUTO=0` to refuse. `make verify` reads your displays, including brightness. It never registers shortcuts, saves settings or intentionally changes a display.
+
+The build compresses the icon with Xcode's pngcrush when it is available. `make BLOOD=/path/to/blood build` picks a specific compiler.
+
+## House rules
+
+The app, platform bindings, tests and icon packer are all Blood. Keep the app free of handwritten foreign-language sources and third-party runtimes. List individual framework symbols in [package.blood](package.blood). Keep build-only permissions out of the application.
 
 ## Source map
 
@@ -32,5 +53,6 @@ Use simulated drivers for changes in automated tests. Keep live smoke checks rea
 - Check mode, arrangement and mirror previews on two screens. Test Keep, Revert, timeout and disconnect. Verify favourites after a restart and reconnect.
 - Switch a monitor to another input and back, from the menu and the command line. Note whether it still answers and whether macOS keeps the display.
 - Check native and DDC brightness with real hardware, including a blocked adapter. Confirm no second dimmer appears on failure.
-- Measure idle CPU, wakeups and memory on the running app. Repeat menu open and close cycles. Record hardware results in the [parity tracker](docs/parity.md).
-- Review private API use and document unsupported configurations. The local ad hoc signature is for development. Sign and notarise any public binary separately, then verify the distributed archive on another Mac.
+- Measure idle CPU, wakeups and memory on the running app. Repeat menu open and close cycles. Record hardware results in the [test log](docs/testing.md).
+- Review private API use and document unsupported configurations. Releases carry an ad hoc signature for now, so macOS blocks a downloaded copy until its owner approves it. Check that the steps in the README still match, from a real download on another Mac.
+- Update the [changelog](CHANGELOG.md) and both version keys in [Info.plist](mac/Info.plist). Run `make package` and attach the zip and checksum to the release.

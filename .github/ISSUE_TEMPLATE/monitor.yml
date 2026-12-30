@@ -1,0 +1,43 @@
+name: Monitor report
+description: Tell me how BloodierDisplay behaves with your monitor, good or bad.
+title: "Monitor: "
+labels: [monitor]
+body:
+  - type: input
+    id: monitor
+    attributes:
+      label: Monitor
+      placeholder: Dell P2725HE
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options: [HDMI, DisplayPort, USB-C, Thunderbolt, Dock or adapter, DisplayLink, Other]
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Pro M4, macOS 26.6
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works?
+      description: Leave a box empty if it failed or you didn't try it. Say which below.
+      options:
+        - label: Brightness slider
+        - label: Brightness keys
+        - label: Contrast
+        - label: Input list
+        - label: Switching input and back
+        - label: Changing resolution
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What happened, and what did you expect? The output of `bloodier list` helps. Remove serial numbers before posting.

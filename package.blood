@@ -1,7 +1,7 @@
 Package {
     name: "bloodier"
     entry: "bloodier.main"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     caps: [.Env, .Stdio]
     ffi: .Some { value: Ffi {
         symbols: [

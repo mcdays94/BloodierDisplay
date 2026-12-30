@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: 0.0.28
+      BLOOD_SHA256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          file="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$file" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      # A runner has no real monitor, so this leaves out the live checks in make verify.
+      - run: make check test build

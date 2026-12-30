@@ -6,7 +6,7 @@
     <key>CFBundleName</key><string>BloodierDisplay</string>
     <key>CFBundleDisplayName</key><string>BloodierDisplay</string>
     <key>CFBundleIconFile</key><string>Spill.icns</string>
-    <key>CFBundleIdentifier</key><string>local.bloodierdisplay.app</string>
+    <key>CFBundleIdentifier</key><string>io.github.mcdays94.bloodierdisplay</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>

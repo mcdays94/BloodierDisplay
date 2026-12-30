@@ -148,7 +148,7 @@ test "monitor controls appear only for a monitor that answers over DDC" {
     assert !has(compose(state), "Monitor Controls")
     let d = state.panels[1].screen.display.clone()
     for case in [("ddc", 100u64, true), ("software", 40, true), ("software", 100, false), ("native", 50, false)] {
-        d.brightness = .Some(Brightness { method: case.0, percent: case.1 })
+        d.brightness = .Some(Brightness { method: case.0.clone(), percent: case.1 })
         assert has_controls(d) == case.2
     }
     d.brightness = .Some(Brightness { method: "ddc", percent: 100 })

@@ -322,7 +322,7 @@ priv fn reset_settings() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
     if login_state() == 1 { change_login(false) }
     // A keyboard that kept the redirection must still be put right later.
     let mark = setting(REDIRECTED)
-    let domain = quartz_key(c"local.bloodierdisplay.app")
+    let domain = quartz_key(APP_ID)
     UI.forget(UI.defaults(UI.defaults_class()), domain)
     let _ = UI.sync(domain)
     if !mark.is_empty() { let _ = store_setting(REDIRECTED, mark) }

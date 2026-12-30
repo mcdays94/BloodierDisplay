@@ -119,7 +119,7 @@ pub fn backlight_receive(port: u64, op: i32, data: u64, info: u64) -> u64 {
 }
 
 priv fn backlight_port_name() -> BacklightRef needs { LightAPI } {
-    backlight_string(c"local.bloodierdisplay.app.shade.v1")
+    backlight_string(c"io.github.mcdays94.bloodierdisplay.shade.v1")
 }
 
 priv fn backlight_mode(address: std.ffi.Ptr<u64>) -> u64 needs { LightAPI } {

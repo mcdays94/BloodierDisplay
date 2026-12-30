@@ -225,7 +225,7 @@ priv fn input_command(panel: Panel, wanted: Option<u64>, dry: bool, json: bool) 
     if dry { line("Preview only: $now → $name")?; return 0 }
     match set_input(panel.id, code) {
         .Done => { line("Input: $name")?; return 0 },
-        .Silent => { line("Asked for $name. The monitor stopped answering, which is normal once it leaves this Mac.")?; return 0 },
+        .Silent => { line("Asked for $name. The monitor stopped answering for a moment, which is normal while it switches.")?; return 0 },
         .Stayed => std.sys.Stdio.eprintln("The monitor still reports $now. Check that something is connected to $name."),
         .Refused => std.sys.Stdio.eprintln("The monitor did not accept $name."),
     }

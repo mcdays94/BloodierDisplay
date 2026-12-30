@@ -158,7 +158,7 @@ priv fn read_inputs(panel: Panel) -> Option<Inputs> needs { UI, DisplayAPI, Ligh
 @derive(Copy)
 priv enum Switch { Refused, Stayed, Done, Silent }
 
-// A monitor that has left this Mac's input can stop answering it.
+// A monitor can stop answering while it switches, in either direction.
 priv fn set_input(display: u64, code: u64) -> Switch needs { LightIO } {
     let sent = false
     let packet = vcp_change(INPUT_CODE, code)
