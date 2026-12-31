@@ -90,7 +90,7 @@ priv fn mirror_change(group: [MirrorInfo], source: u64, target: u64, dry: bool)
 priv fn add_mirrors(mut rows: Vec<Row>, group: [MirrorInfo], d: MirrorInfo) {
     if group.len() < 2 { return }
     if d.source != 0 {
-        rows.push(Row { depth: 0, title: "Showing display #${d.source}" })
+        add_note(mut rows, 0, "Showing display #${d.source}", "")
         if mirror_block(group, 0, d.display).is_empty() {
             rows.push(button_row(0, "Stop Mirroring", Button { op: MIRROR, display: d.display }))
         }
@@ -106,6 +106,6 @@ priv fn add_mirrors(mut rows: Vec<Row>, group: [MirrorInfo], d: MirrorInfo) {
         }
     }
     if items.is_empty() { return }
-    rows.push(Row { depth: 0, title: "Mirror Display", kind: "group" })
+    add_row(mut rows, 0, "Mirror Display", "group", 0, false)
     for item in move items { rows.push(move item) }
 }

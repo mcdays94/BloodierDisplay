@@ -10,7 +10,7 @@ priv struct TimingQuery {
 }
 
 priv fn parse_hz(text: str) -> Option<u64> {
-    let parts = text.split(".")
+    let parts = pieces(text, ".")
     if parts.is_empty() || parts.len() > 2 { return .None }
     let .Some(whole) = number(parts[0]) else { return .None }
     if whole > 10000 { return .None }
@@ -22,16 +22,16 @@ priv fn parse_hz(text: str) -> Option<u64> {
 
 priv fn timing_query(text: str) -> Option<TimingQuery> {
     if text.is_empty() || text.len() > 40 { return .None }
-    let density = text.split(":")
+    let density = pieces(text, ":")
     if density.is_empty() || density.len() > 2 { return .None }
     let scale = if density.len() == 1 { 0u64 } else {
         match density[1] { "1x" => 1u64, "2x" => 2u64, _ => { return .None } }
     }
-    let timing = density[0].split("@")
+    let timing = pieces(density[0], "@")
     if timing.is_empty() || timing.len() > 2 { return .None }
     let rate: Option<u64> = if timing.len() == 1 { .None } else { parse_hz(timing[1]) }
     if timing.len() == 2 && !rate.is_some() { return .None }
-    let size = timing[0].split("x")
+    let size = pieces(timing[0], "x")
     if size.len() != 2 { return .None }
     let .Some(width) = number(size[0]) else { return .None }
     let .Some(height) = number(size[1]) else { return .None }

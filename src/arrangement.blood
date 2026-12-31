@@ -95,11 +95,18 @@ priv fn parse_placement(args: Vec<str>) -> Command {
     }
     let .Some(anchor) = number(args[3]) else { return .Invalid }
     if anchor == 0 { return .Invalid }
-    let alignment: u64 = if count == 4 { 1 } else {
+    let action = Placement { display, anchor, side }
+    if count == 5 {
         match args[4] {
-            "start" => 0, "centre" | "center" => 1, "end" => 2,
-            _ => { return .Invalid },
+            "start" => { action.alignment = 0 },
+            "centre" | "center" => (),
+            "end" => { action.alignment = 2 },
+            _ => {
+                let .Some(points) = signed(args[4]) else { return .Invalid }
+                action.alignment = FREE
+                action.shift = points
+            },
         }
     }
-    .Arrange { action: Placement { display, anchor, side, alignment }, dry }
+    .Arrange { action, dry }
 }

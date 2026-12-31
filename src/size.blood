@@ -1,0 +1,458 @@
+namespace bloodier
+
+// The Size slider. It offers only modes drawn at twice the size of the desktop,
+// in the panel's own shape and at the refresh rate in use. Moving it applies at
+// once, without the countdown: the way back is the same slider.
+priv const SIZE: u64 = 38
+priv const SIZE_SYMBOL: str = "textformat.size"
+priv const LARGER: u64 = 1
+priv const SMALLER: u64 = 2
+priv const NOTCH: u64 = 56 // 1 hides it, 0 shows it.
+priv const HIDE_NOTCH: u64 = 5
+priv const SHOW_NOTCH: u64 = 6
+
+@derive(std.Json)
+priv struct Scale { stops: Vec<str>, position: u64, current: str }
+
+@derive(std.Json)
+priv struct SizeList { current: Mode, sizes: Vec<Mode> }
+
+priv fn size_name(m: Mode) -> str { "${m.width} × ${m.height}" }
+
+// Scaled sizes round. 1352 × 878 stands for 3024 × 1964 pixels.
+priv fn same_shape(m: Mode, panel: Mode) -> bool {
+    let a = m.width * panel.pixel_height
+    let b = m.height * panel.pixel_width
+    (std.num.max(a, b) - std.num.min(a, b)) * 100 <= b
+}
+
+// macOS offers each size of a panel with a notch twice. The shorter one starts
+// below the notch.
+priv fn notch_twin(s: Screen) -> Option<Mode> {
+    let now = s.display.current
+    if !s.display.built_in || !now.hidpi { return .None }
+    for m in s.modes {
+        let tall = std.num.max(m.height, now.height)
+        let gap = tall - std.num.min(m.height, now.height)
+        if selectable(m) && m.width == now.width && m.pixel_width == now.pixel_width && m.millihertz == now.millihertz &&
+           gap > 0 && gap * 20 <= tall { return .Some(m) }
+    }
+    .None
+}
+
+priv fn notch_hidden(s: Screen) -> bool { if notch_twin(s) is .Some(m) { m.height > s.display.current.height } else { false } }
+
+priv fn hide_notch(s: Screen, on: bool, dry: bool) -> Outcome needs { UI, DisplayAPI, Slots } {
+    let .Some(m) = notch_twin(s) else { return refused("${s.display.name} has no notch to hide at this size.") }
+    if notch_hidden(s) == on { return Outcome { code: 0, message: if on { "The notch is already hidden." } else { "The notch already shows." } } }
+    set_size(s, m, dry)
+}
+
+// From a third of the panel's pixels up to all of them, smallest first. Below
+// 900 points macOS's own windows no longer fit.
+priv fn size_stops(s: Screen) -> Vec<Mode> {
+    let stops: Vec<Mode> = []
+    let full = std.num.max(s.panel.pixel_width, s.panel.pixel_height)
+    if full == 0 { return move stops }
+    // Without the notch, the other sizes leave it out as well.
+    let shape = s.panel
+    if notch_hidden(s) { shape.pixel_height = shape.pixel_width * s.display.current.pixel_height / s.display.current.pixel_width }
+    let ambiguous = ambiguous_ids(s.modes)
+    for m in s.modes {
+        let side = std.num.max(m.width, m.height)
+        if !selectable(m) || m.pixel_width != 2 * m.width || m.pixel_height != 2 * m.height ||
+           m.millihertz != s.display.current.millihertz || side < 900 || side * 3 < full || side > full ||
+           !same_shape(m, shape) || ambiguous.contains(m.id) { continue }
+        let known = false
+        for other in stops { if same_size(m, other) { known = true } }
+        if !known { stops.push(m) }
+    }
+    sort_modes(mut stops)
+    stops.reverse()
+    move stops
+}
+
+// The current mode may not be a stop. Show the nearest one.
+priv fn size_position(stops: [Mode], current: Mode) -> u64 {
+    let best = 0u64
+    let gap = std.u64.MAX
+    for i in 0..stops.len() {
+        let w = stops[i].width
+        let away = std.num.max(w, current.width) - std.num.min(w, current.width)
+        if away < gap { best = i; gap = away }
+    }
+    best
+}
+
+priv fn size_step(stops: [Mode], current: Mode, direction: u64) -> Option<Mode> {
+    let below = 0u64
+    let above = 0u64
+    for m in stops {
+        if m.width < current.width { below += 1 }
+        if m.width > current.width { above += 1 }
+    }
+    // With many stops, one press moves about a twelfth of the way.
+    let stride = std.num.max(1u64, stops.len() / 12)
+    if direction == LARGER {
+        return if below == 0 { .None } else { .Some(stops[below - std.num.min(stride, below)]) }
+    }
+    if above == 0 { return .None }
+    .Some(stops[stops.len() - above + std.num.min(stride, above) - 1])
+}
+
+priv fn size_row(s: Screen) -> Option<Row> {
+    let stops = size_stops(s)
+    if stops.len() < 2 { return .None }
+    let d = s.display.clone()
+    .Some(Row { depth: 0, title: "Size", kind: "size", display: d.id, detail: d.name.clone(),
+                scale: .Some(Scale { stops: [size_name(m) for m in stops], current: size_name(d.current),
+                                     position: size_position(stops, d.current) }) })
+}
+
+priv fn size_key(uuid: str) -> str { "size.v1.$uuid" }
+
+priv fn set_size(s: Screen, target: Mode, dry: bool) -> Outcome needs { UI, DisplayAPI, Slots } {
+    let uuid = platform_identity(s.display.id)
+    // Each write is still tried in this app first and read back. Only a mode that
+    // macOS confirms is kept until logout.
+    let result = provide { Quartz } { switch_mode(s, target.id, dry, true) }
+    if result.code == 0 && !dry && !uuid.is_empty() { let _ = Slots.write(size_key(uuid), fingerprint(target)) }
+    move result
+}
+
+// Once a display has a remembered size, it follows every later choice for it.
+priv fn follow_size(uuid: str, now: Mode) -> bool needs { Slots } {
+    if uuid.is_empty() || now.width == 0 { return false }
+    let saved = Slots.load(size_key(uuid))
+    if saved.is_empty() || saved == fingerprint(now) { return false }
+    Slots.write(size_key(uuid), fingerprint(now))
+}
+
+priv fn live_mode(display: u64) -> Mode needs { DisplayAPI } {
+    let .Some(ref) = DisplayAPI.current(display.to_u32()) else { return QUARTZ_NO_MODE }
+    defer DisplayAPI.release(ref)
+    quartz_describe(ref)
+}
+
+// One "ID=UUID" for each connected display whose size has been checked,
+// "ID=-UUID" if that failed once, or "ID=!UUID" if it failed twice.
+priv fn seen_screens() -> str needs { DisplayAPI } { quartz_text(quartz_get(quartz_local(), c"BDSeen")) }
+
+// 0 for a new display, 1 and 2 for the failures and 3 for done.
+priv fn size_state(seen: str, uuid: str) -> u64 {
+    if holds(seen, "!$uuid") { 2 } else if holds(seen, "-$uuid") { 1 } else if holds(seen, uuid) { 3 } else { 0 }
+}
+
+// A monitor can drop out and return faster than the next check.
+priv fn drop_unplugged() needs { UI, DisplayAPI } {
+    let kept = ""
+    for entry in pieces(seen_screens(), " ") {
+        let id = number(pieces(entry, "=")[0]) ?? 0
+        if id != 0 && DisplayAPI.online(id.to_u32()) != 0 { kept.push("$entry ") }
+    }
+    DisplayAPI.set(quartz_local(), ns(kept), quartz_key(c"BDSeen"))
+}
+
+// Opening the menu is a quiet moment to notice a mode chosen in System
+// Settings. A saved size that the display does not offer now stays saved.
+priv fn follow_sizes() needs { UI, DisplayAPI, Slots } {
+    if quartz_get(quartz_local(), c"BDSizeCheck").raw != 0 { return }
+    let seen = seen_screens()
+    for i in 0..platform_count() {
+        let d = read_display(i)
+        if !blocked_reason(d).is_empty() { continue }
+        let uuid = platform_identity(d.id)
+        if uuid.is_empty() || !lists(seen, "${d.id}=$uuid", " ") { continue }
+        let saved = Slots.load(size_key(uuid))
+        if saved.is_empty() || saved == fingerprint(d.current) { continue }
+        if resolve_saved(read_screen(i).modes, saved).is_some() { let _ = follow_size(uuid, d.current) }
+    }
+}
+
+// Several notices often arrive together. One check covers them.
+priv fn recheck_sizes(delay: f64) needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    if quartz_get(local, c"BDSizeCheck").raw != 0 { return }
+    DisplayAPI.set(local, DisplayAPI.boolean(DisplayAPI.number_class(), true), quartz_key(c"BDSizeCheck"))
+    UI.later(controller(), UI.sel(c"restoreSizes:"), .None, delay)
+}
+
+// Put a size back once per connection. After that, a change made elsewhere is
+// the user's own.
+@c_fn("bloodier_sizes")
+pub fn restore_sizes(_owner: u64, _cmd: u64, _sender: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, PanelAPI, LightAPI, MacSlots } {
+            let local = quartz_local()
+            DisplayAPI.remove(local, quartz_key(c"BDSizeCheck"))
+            if busy() { recheck_sizes(1.0); return }
+            start_action()
+            defer finish_action()
+            if platform_scan() <= 0 { return }
+            let before = seen_screens()
+            let now = ""
+            let again = false
+            for i in 0..platform_count() {
+                let id = platform_tile(i).id
+                if !platform_valid(id) { continue }
+                let uuid = platform_identity(id)
+                if uuid.is_empty() { continue }
+                let state = size_state(before, uuid)
+                if state == 0 { load_picture(id, uuid) }
+                // A failed try can change the screens for a moment and so lead here
+                // again. After the second one, the size waits for the next connection.
+                if state < 2 { state = if restore_size(i, uuid) { 3 } else { state + 1 } }
+                if state == 1 { again = true }
+                now.push("$id=${match state { 1 => "-", 2 => "!", _ => "" }}$uuid ")
+                restore_signal(id, uuid)
+            }
+            DisplayAPI.set(local, ns(now), quartz_key(c"BDSeen"))
+            if again { recheck_sizes(2.0) }
+        }
+    }
+}
+
+// False asks for one more try.
+priv fn restore_size(index: u64, uuid: str) -> bool needs { UI, DisplayAPI, Slots } {
+    let saved = Slots.load(size_key(uuid))
+    if saved.is_empty() { return true }
+    let screen = read_screen(index)
+    let .Some(m) = resolve_saved(screen.modes, saved) else { return true }
+    m == screen.display.current || set_size(screen, m, false).code == 0
+}
+
+// AppKit learns of the new size a moment later. Draw the notice after that.
+priv fn announce_size(display: u64) needs { UI, DisplayAPI } {
+    clear_notices()
+    let sender = UI.auto(UI.create(UI.object_class()))
+    keep_action(sender, MenuAction { button: Button { op: SIZE, display } })
+    let timer = UI.timer(UI.timer_class(), 0.3, controller(), UI.sel(c"showSize:"), .Some(sender), false)
+    UI.add_timer(UI.run_loop(UI.loop_class()), timer, global_string(UI.default_mode()))
+    modal_timer(timer)
+}
+
+priv fn screen_name(display: u64) -> str needs { UI, DisplayAPI } {
+    let own = own_name(display.to_u32())
+    if !own.is_empty() { return move own }
+    if find_screen(display) is .Some(screen) {
+        let name = quartz_text(DisplayAPI.name(screen) ?? QuartzRef {})
+        if !name.is_empty() { return move name }
+    }
+    "Display #$display"
+}
+
+@c_fn("bloodier_size")
+pub fn show_size(_owner: u64, _cmd: u64, timer: u64) {
+    provide { UI, DisplayAPI } {
+        let .Some(sender) = UI.user_info(QuartzRef { raw: timer }) else { return }
+        let display = get_action(sender).button.display
+        let _ = flash(display, SIZE_SYMBOL, screen_name(display), size_name(live_mode(display)))
+    }
+}
+
+priv fn size_view(target: QuartzRef, row: Row, scale: Scale) -> QuartzRef needs { UI, DisplayAPI } {
+    let box = UI.auto(UI.init_view(UI.alloc(UI.view_class()), move rect(0.0, 0.0, 276.0, 70.0)))
+    UI.resize(box, 2)
+    let _ = label_at(box, row.title, rect(17.0, 46.0, 100.0, 18.0))
+    let quiet = UI.secondary(UI.color_class())
+    let label = label_at(box, scale.current, rect(119.0, 46.0, 140.0, 18.0))
+    let small = UI.digits(UI.font_class(), 11.0, 0.0)
+    let left = label_at(box, "Larger text", rect(17.0, 3.0, 110.0, 15.0))
+    let right = label_at(box, "More space", rect(149.0, 3.0, 110.0, 15.0))
+    for end in [left, right] { UI.font(end, small); UI.color(end, quiet) }
+    UI.color(label, quiet)
+    for end in [label, right] { UI.align(end, 2); UI.resize(end, 1) } // Right on arm64
+    let n = scale.stops.len()
+    let slider = flat_slider(rect(15.0, 19.0, 246.0, 26.0), scale.position.to_f64(), 0.0, (n - 1).to_f64(), target)
+    UI.resize(slider, 2)
+    // More marks than this run together. pick_size rounds instead.
+    if n <= 16 { UI.ticks(slider, n.to_i64()); UI.snap(slider, true) }
+    UI.accessibility(slider, ns("${row.title}, ${row.detail}"))
+    UI.spoken(slider, ns(scale.current))
+    UI.identifier(slider, ns(row_identifier(row)))
+    UI.tip(slider, ns("Changes when you let go. Drag back to undo it."))
+    let names = DisplayAPI.array(DisplayAPI.array_class())
+    for name in scale.stops { DisplayAPI.append(names, ns(name)) }
+    UI.associate(slider, UI.size_fn().raw(), names.raw, 1)
+    UI.associate(slider, UI.slider_fn().raw(), label.raw, 1)
+    keep_action(slider, MenuAction { button: Button { op: SIZE, display: row.display } })
+    UI.append(box, slider)
+    box
+}
+
+// A drag only names the size below the pointer. Letting go applies it, and so
+// does a VoiceOver step.
+priv fn pick_size(slider: QuartzRef, display: u64) needs { UI, DisplayAPI, Slots } {
+    let names = QuartzRef { raw: UI.associated(slider, UI.size_fn().raw()) }
+    let label = QuartzRef { raw: UI.associated(slider, UI.slider_fn().raw()) }
+    let at = UI.exact(slider).round().to_i64()
+    if at < 0 || at.to_u64() >= quartz_count(names) || busy() { return }
+    let name = DisplayAPI.at(names, at.to_u64())
+    UI.text(label, name)
+    UI.spoken(slider, name)
+    if (UI.buttons(UI.event_class()) & 1) != 0 { return }
+    UI.set_value(slider, at)
+    let .Some(screen) = find_display(display) else {
+        UI.enable(slider, false)
+        UI.text(label, ns("Unavailable"))
+        return
+    }
+    let stops = size_stops(screen)
+    let wanted = quartz_text(name)
+    let target: Option<Mode> = .None
+    for m in stops { if size_name(m) == wanted { target = .Some(m) } }
+    if target == .Some(screen.display.current) { return }
+    let below = pointer_below(display)
+    // macOS reports the change while it happens. Being busy keeps the menu open,
+    // and the new scan matches it to the screens again.
+    start_action()
+    let done = if target is .Some(m) { set_size(screen, m, false).code == 0 } else { false }
+    finish_action()
+    let _ = platform_scan()
+    if done {
+        announce_size(display)
+        let menu = quartz_get(quartz_local(), c"BDTracking")
+        if menu.raw == 0 { return }
+        // Its screen may now end above the slider. Then the menu has to go.
+        if left_outside(below, quartz_tile(display.to_u32())) { UI.cancel(menu) }
+        else { refresh_size(menu, display) }
+        return
+    }
+    UI.set_value(slider, size_position(stops, live_mode(display)).to_i64())
+    UI.text(label, ns("Not changed"))
+}
+
+// The pointer's place from the top left corner of this display, which stays put.
+priv fn pointer_below(display: u64) -> Option<Point> needs { UI, DisplayAPI } {
+    let .Some(screen) = find_screen(display) else { return .None }
+    let area = UI.bounds(screen)
+    let p = UI.pointer(UI.event_class())
+    if !contains_point(area, p) { return .None }
+    .Some(Point { x: p.x - area.x, y: area.y + area.height - p.y })
+}
+
+priv fn left_outside(at: Option<Point>, t: Tile) -> bool {
+    if at is .Some(p) { return p.x >= t.width.to_f64() || p.y + 20.0 >= t.height.to_f64() }
+    false
+}
+
+// Redraw only what the size changed. The slider in use must stay.
+priv fn refresh_size(menu: QuartzRef, display: u64) needs { UI, DisplayAPI } {
+    let .Some(s) = find_display(display) else { return }
+    s.extra = read_extra(s)
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    let uuid = platform_identity(display)
+    if !uuid.is_empty() {
+        let current = s.display.current
+        add_favourites(mut rows, s.display, .Some(menu_slots(s, uuid)),
+                       resolve_saved(s.modes, fingerprint(current)) == .Some(current))
+    }
+    for i in 0..UI.size(menu) {
+        let item = UI.item(menu, i)
+        let id = quartz_text(UI.identity(item) ?? QuartzRef {})
+        if id.is_empty() { continue }
+        if id == "bd.arrangement" {
+            if canvas(desktop(), panel_names(), menu) is .Some(view) { UI.view(item, view) }
+            continue
+        }
+        for k in 0..rows.len() {
+            if rows[k].depth != 0 || row_identifier(rows[k]) != id { continue }
+            if rows[k].kind == "current" { UI.title(item, ns(rows[k].title)) }
+            if UI.child(item) is .Some(child) { build_menu(child, controller(), nested_rows(rows, k)) }
+        }
+    }
+}
+
+priv fn nested_rows(rows: Vec<Row>, parent: u64) -> Vec<Row> {
+    let result: Vec<Row> = []
+    for i in parent + 1..rows.len() {
+        if rows[i].depth <= rows[parent].depth { break }
+        let row = rows[i].clone()
+        row.depth -= rows[parent].depth + 1
+        result.push(move row)
+    }
+    move result
+}
+
+// The caller holds a fresh scan and the action lock.
+priv fn step_size(display: u64, direction: u64) needs { UI, DisplayAPI, Slots } {
+    let .Some(s) = find_display(display) else { return }
+    let stops = size_stops(s)
+    let name = screen_name(display)
+    if stops.len() < 2 { let _ = flash(display, PROBLEM, name, "No other sharp sizes on this display."); return }
+    let .Some(m) = size_step(stops, s.display.current, direction) else {
+        let end = if direction == LARGER { "the largest text" } else { "the most space" }
+        let _ = flash(display, SIZE_SYMBOL, name, "${size_name(s.display.current)} is $end")
+        return
+    }
+    if set_size(s, m, false).code == 0 { announce_size(display) }
+    else { let _ = flash(display, PROBLEM, name, "The size was not changed.") }
+}
+
+priv fn parse_size(args: Vec<str>) -> Command {
+    let n = args.len()
+    if n < 2 || n > 4 { return .Invalid }
+    let .Some(display) = number(args[1]) else { return .Invalid }
+    if display == 0 { return .Invalid }
+    if n == 2 || (n == 3 && args[2] == "--json") {
+        return .Size { display, step: 0, wanted: .None, dry: false, json: n == 3 }
+    }
+    if n == 4 && args[3] != "--dry-run" { return .Invalid }
+    let step = match args[2] {
+        "larger" => LARGER, "smaller" => SMALLER, "add" => ADD_SIZES, "remove" => REMOVE_SIZES,
+        "hide-notch" => HIDE_NOTCH, "show-notch" => SHOW_NOTCH, _ => 0,
+    }
+    let wanted = timing_query(args[2])
+    if step == 0 {
+        let .Some(q) = wanted else { return .Invalid }
+        if q.rate.is_some() || q.scale != 0 { return .Invalid }
+    }
+    .Size { display, step, wanted, dry: n == 4, json: false }
+}
+
+priv fn size_command(s: Screen, step: u64, wanted: Option<TimingQuery>, dry: bool, json: bool) -> u8
+    needs { UI, DisplayAPI, LightAPI, Slots, std.sys.Stdio, std.os.Libc } {
+    let stops = size_stops(s)
+    let now = s.display.current
+    if json { line(object("current sizes", [mode_json(now), modes_json(stops)])); return 0 }
+    let blocked = blocked_reason(s.display)
+    if !blocked.is_empty() { return report(refused(move blocked)) }
+    if step == ADD_SIZES || step == REMOVE_SIZES {
+        let result = change_extra(s, step == ADD_SIZES, dry)
+        if result.code == 4 { result.code = 0 }
+        return report(result)
+    }
+    if step == HIDE_NOTCH || step == SHOW_NOTCH { return report(hide_notch(s, step == HIDE_NOTCH, dry)) }
+    if stops.len() < 2 { return report(refused("${s.display.name} has no other sharp sizes at ${frequency(now.millihertz)}.")) }
+    let target: Option<Mode> = .None
+    if wanted is .Some(q) {
+        for m in stops { if m.width == q.width && m.height == q.height { target = .Some(m) } }
+        if target is .None { return report(refused("No such size. Choose from: ${size_names(stops)}.")) }
+    } else if step != 0 {
+        target = size_step(stops, now, step)
+        if target is .None {
+            return report(refused("${size_name(now)} is already ${if step == LARGER { "the largest text" } else { "the most space" }}."))
+        }
+    }
+    let .Some(m) = target else {
+        line("${display_label(s.display)}  ${summary(now)}")
+        for stop in stops { line("${if stop == now { "*" } else { " " }} ${size_name(stop)}") }
+        if read_extra(s).state == .Offered { line("Finer steps: bloodier size ${s.display.id} add") }
+        return 0
+    }
+    let result = set_size(s, m, dry)
+    if result.code != 0 { return report(result) }
+    line(if dry { "Preview only: ${s.display.name}: ${size_name(now)} → ${size_name(m)}, sharp" }
+         else { "${s.display.name}: ${size_name(m)}, sharp" })
+    0
+}
+
+priv fn size_names(stops: Vec<Mode>) -> str {
+    let text = ""
+    for m in stops {
+        if !text.is_empty() { text.push(", ") }
+        text.push("${m.width}x${m.height}")
+    }
+    text
+}

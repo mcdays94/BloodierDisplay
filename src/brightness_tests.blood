@@ -51,7 +51,8 @@ test "real zero differs from hardware unavailable" {
         assert adjust(7, level, 0, false) == 0
         assert adjust(7, level, 101, false) == -3
         assert std.sys.Stdio.Capture.stderr_text()? == ""
-        assert move_slider(7, 1, test_panel(), 63) == 63
+        let old = 200u64
+        assert move_slider(7, 1, test_panel(), 63, mut old) == 63
         assert std.sys.Stdio.Capture.stderr_text()? == "native 7 63\n"
     }
 }
@@ -212,7 +213,8 @@ test "DDC drops malformed checksums, unrelated VCP replies and invalid ranges" {
 
 test "hardware loss does not switch a hardware slider over to a dimmer" {
     provide { std.sys.Stdio.Capture, Lamps(-1, 100, false) } {
-        assert move_slider(7, 2, test_panel(), 60) == -1
+        let old = 200u64
+        assert move_slider(7, 2, test_panel(), 60, mut old) == -1
         let ddc = Brightness { method: "ddc", raw_max: 300, percent: 50 }
         assert adjust(7, ddc, 75, false) == -1
         assert std.sys.Stdio.Capture.stderr_text()? == "probe 7\nset 7 0 225 73\n"
@@ -233,7 +235,8 @@ test "unreachable DDC falls back to software with a visible floor" {
 test "Option offers independent dimming even on an Apple backlight" {
     provide { std.sys.Stdio.Capture, Lamps(57, 100, true) } {
         assert read_light(test_panel(), true).get()?.method == "software"
-        assert move_slider(7, 3, test_panel(), 30) == 30
+        let old = 200u64
+        assert move_slider(7, 3, test_panel(), 30, mut old) == 30
         assert std.sys.Stdio.Capture.stderr_text()? == "overlay 7 30\n"
     }
 }
@@ -250,7 +253,8 @@ test "recovering hardware cannot hide an active overlay" {
 test "a stale ID, mirror, inactive or built-in screen never reaches the DDC bus" {
     provide { std.sys.Stdio.Capture, Lamps(-1, 100, true) } {
         let panel = test_panel()
-        assert move_slider(9, 2, panel, 45) == -1
+        let old = 200u64
+        assert move_slider(9, 2, panel, 45, mut old) == -1
         panel.mirrored = true
         assert !brightness_for(panel).is_some()
         panel.mirrored = false

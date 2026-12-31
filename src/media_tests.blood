@@ -57,7 +57,7 @@ test "the brightness key choice names its state and offers one way out" {
         for rival in ["", "Lunar"] {
             let rows: Vec<Row> = []
             media_rows(mut rows, state, rival)
-            assert rows.len() == 2 && rows[0].title == "Use Mac Brightness Keys" && rows[0].selected == (state != 0)
+            assert rows.len() == 2 && rows[0].detail.is_empty() == (state < 2 && rival == "") && rows[0].title == "Use Mac Brightness Keys" && rows[0].selected == (state != 0)
             assert row_identifier(rows[0]) == if state == 0 { "bd.shortcut.8.1" } else { "bd.shortcut.8.0" }
             assert !rows[0].detail.contains("permission")
             assert rows[0].detail.contains("Lunar") == (rival == "Lunar" && state < 2)

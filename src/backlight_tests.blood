@@ -31,13 +31,13 @@ test "transport accepts only the controls the app offers and either read checksu
     assert !backlight_packet([132, 3, 16, 1, 14, 166], 0)
     assert !backlight_packet([132, 3, 16, 1, 14, 167], 11)
     assert !backlight_packet([130, 1, 16, 253], 0)
-    assert !backlight_packet([130, 1, 17, 252], 11)
+    assert backlight_packet([130, 1, 17, 252], 11) && !backlight_packet([130, 1, 17, 251], 11)
     // Contrast, input and the capability list, then power, which stays out.
     assert backlight_packet([130, 1, 18, 255], 11) && backlight_packet([130, 1, 96, 141], 11)
     assert backlight_packet(vcp_change(INPUT_CODE, 27), 0) && backlight_packet(vcp_change(CONTRAST_CODE, 75), 0)
     assert backlight_packet([131, 243, 0, 32, 62], 38) && backlight_packet([131, 243, 0, 32, 111], 38)
     assert !backlight_packet([131, 243, 0, 32, 62], 11) && !backlight_packet([131, 243, 0, 32, 63], 38)
-    assert !backlight_packet(vcp_change(0xd6, 4), 0) && !backlight_packet([130, 1, 214, 59], 11)
+    assert backlight_packet(vcp_change(0xd6, 4), 0) && !backlight_packet(vcp_change(4, 1), 0) && !backlight_packet(vcp_change(10, 1), 0)
     assert !backlight_packet([], 0)
     assert !backlight_packet([130], 11)
 }

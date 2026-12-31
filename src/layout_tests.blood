@@ -37,7 +37,7 @@ test "making a different screen primary preserves all pairwise distances" {
 test "dragging the main display keeps its status and translates the other displays" {
     let v = pair()
     let proposal = v.clone()
-    let action = nearest(v, 1, 3380, 90, mut proposal[..])
+    let action = nearest(v, 1, 3380, 90, 80, mut proposal[..])
     assert action.side == RIGHT && action.anchor == 2 && action.alignment == 1
     assert proposal[0].main && proposal[0].x == 0 && proposal[0].y == 0
     assert proposal[1].x == -1920 && proposal[1].y == -90
@@ -46,11 +46,27 @@ test "dragging the main display keeps its status and translates the other displa
 test "drag snapping selects a valid adjacent edge, not the midpoint of a screen" {
     let v = pair()
     let proposal = v.clone()
-    let action = nearest(v, 2, -474, -1088, mut proposal[..])
+    let action = nearest(v, 2, -474, -1088, 80, mut proposal[..])
     assert action.side == ABOVE && action.anchor == 1 && action.alignment == 2
     assert proposal[1].x == -480 && proposal[1].y == -1080
-    assert nearest(v, 99, 0, 0, mut proposal[..]).display == 0
-    assert nearest(v, 1, 0, 0, mut proposal[..1]).display == 0
+    assert nearest(v, 99, 0, 0, 80, mut proposal[..]).display == 0
+    assert nearest(v, 1, 0, 0, 80, mut proposal[..1]).display == 0
+}
+
+test "a dragged screen can stop anywhere along an edge, and snaps when close to an aligned place" {
+    let v = pair()
+    let proposal = v.clone()
+    let free = nearest(v, 2, 1450, 300, 80, mut proposal[..])
+    assert free == Placement { display: 2, anchor: 1, side: RIGHT, alignment: FREE, shift: 300 }
+    assert proposal[1].x == 1440 && proposal[1].y == 300 && valid_layout(proposal)
+    assert nearest(v, 2, 1450, 70, 80, mut proposal[..]).alignment == 0
+    // Past the end, a strip of the edge stays shared.
+    assert nearest(v, 2, 1600, 880, 80, mut proposal[..]).shift == 900 - SHARED && proposal[1].y == 840
+    assert nearest(v, 2, 400, 960, 80, mut proposal[..]) == Placement { display: 2, anchor: 1, side: BELOW, alignment: FREE, shift: 400 }
+    let up = Placement { display: 2, anchor: 1, side: RIGHT, alignment: FREE, shift: -120 }
+    assert parse(["move", "2", "right", "1", "-120"]) == .Arrange { action: up, dry: false }
+    assert place_in(v, up).get()?[1].y == -120 && place_in(v, Placement { shift: 900, ..up }) is .None
+    assert action_prompt(MenuAction { button: Button { op: POSITION }, placement: up }, []) == "Move Display #2 to the right of Display #1, 120 points above its top edge."
 }
 
 test "reject corner-only contact, gaps, collisions, duplicates and mirrored screens" {

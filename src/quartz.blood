@@ -42,6 +42,8 @@ priv extern service DisplayAPI {
     fn online(d: u32) -> u32 = "CGDisplayIsOnline"
     fn active(d: u32) -> u32 = "CGDisplayIsActive"
     fn primary(d: u32) -> u32 = "CGDisplayIsMain"
+    fn first() -> u32 = "CGMainDisplayID"
+    fn about(d: u32) -> Option<QuartzRef> = "CoreDisplay_DisplayCreateInfoDictionary"
     fn builtin(d: u32) -> u32 = "CGDisplayIsBuiltin"
     fn mirrored(d: u32) -> u32 = "CGDisplayIsInMirrorSet"
     fn fixed(d: u32) -> u32 = "CGDisplayIsAlwaysInMirrorSet"
@@ -67,11 +69,20 @@ priv extern service DisplayAPI {
     fn lines(mode: QuartzRef) -> u64 = "CGDisplayModeGetPixelHeight"
     fn refresh(mode: QuartzRef) -> f64 = "CGDisplayModeGetRefreshRate"
     fn usable(mode: QuartzRef) -> bool = "CGDisplayModeIsUsableForDesktopGUI"
+    fn mode_flags(mode: QuartzRef) -> u32 = "CGDisplayModeGetIOFlags"
+
+    fn table(d: u32, size: u32, @ptr mut red: [f32], @ptr mut green: [f32], @ptr mut blue: [f32], mut count: u32) -> i32 = "CGGetDisplayTransferByTable"
+    fn set_table(d: u32, size: u32, @ptr red: [f32], @ptr green: [f32], @ptr blue: [f32]) -> i32 = "CGSetDisplayTransferByTable"
+    fn power(x: f64, y: f64) -> f64 = "pow"
+    @objc("dataWithBytes:length:") fn floats(cls: QuartzRef, @ptr value: [f32], size: u64) -> QuartzRef
+    @objc("getBytes:length:") fn get_floats(data: QuartzRef, @ptr mut value: [f32], size: u64)
 
     fn begin(@ptr mut plan: [u64]) -> i32 = "CGBeginDisplayConfiguration"
     fn set_mode(plan: u64, d: u32, mode: QuartzRef, options: u64) -> i32 = "CGConfigureDisplayWithDisplayMode"
     fn origin(plan: u64, d: u32, x: i32, y: i32) -> i32 = "CGConfigureDisplayOrigin"
     fn mirror(plan: u64, d: u32, source: u32) -> i32 = "CGConfigureDisplayMirrorOfDisplay"
+    fn connect(plan: u64, d: u32, on: bool) -> i32 = "CGSConfigureDisplayEnabled"
+    fn rotation(d: u32) -> f64 = "CGDisplayRotation"
     fn cancel(plan: u64) -> i32 = "CGCancelDisplayConfiguration"
     fn complete(plan: u64, scope: u32) -> i32 = "CGCompleteDisplayConfiguration"
 
@@ -102,6 +113,7 @@ priv extern service DisplayAPI {
     @objc("unsignedIntValue") fn uint(value: QuartzRef) -> u32
     @objc_class("NSScreen") fn screen_class() -> QuartzRef
     @objc("screens") fn screens(cls: QuartzRef) -> QuartzRef
+    fn windows(kinds: u32, near: u32) -> u64 = "CGWindowListCopyWindowInfo"
     @objc("deviceDescription") fn device(screen: QuartzRef) -> QuartzRef
     @objc("localizedName") fn name(screen: QuartzRef) -> Option<QuartzRef>
 }
@@ -369,7 +381,8 @@ priv fn quartz_desired(entry: QuartzRef, target: Mode) -> QuartzRef needs { Disp
 }
 
 // CGCompleteDisplayConfiguration consumes the plan even on failure. Only
-// Keep may use kCGConfigureForSession (1). All other changes are app-only.
+// Keep and the Size slider may use kCGConfigureForSession (1), and only for a
+// mode this app has just read back. All other changes are app-only.
 priv fn quartz_finish(plan: u64, error: i32, session: bool) -> i32 needs { DisplayAPI } {
     if error != 0 {
         let _ = DisplayAPI.cancel(plan)

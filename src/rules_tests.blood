@@ -1,0 +1,87 @@
+namespace bloodier
+
+test "a link may only do what a person could safely click" {
+    assert link_words("bloodierdisplay://brightness/1/50") == ["brightness", "1", "50"]
+    assert link_words("bloodierdisplay://size/5/larger") == ["size", "5", "larger"]
+    assert link_words("bloodierdisplay://contrast/DELL%20P2725HE/50") == ["contrast", "DELL P2725HE", "50"]
+    assert link_words("bloodierdisplay://appearance/dark-mode/on") == ["appearance", "dark-mode", "on"]
+    // Never a password question, a raw monitor code, another scheme or nothing.
+    for link in ["bloodierdisplay://size/5/add", "bloodierdisplay://size/5/remove", "bloodierdisplay://vcp/5/D6/5",
+                 "bloodierdisplay://set/5/1600x900", "bloodierdisplay://", "https://brightness/1/50",
+                 "bloodierdisplay://brightness/1/500", "bloodierdisplay://name/5/x", "bloodierdisplay://menu"] {
+        assert link_words(link).is_empty()
+    }
+}
+
+test "automation is off by default and says what each rule does" {
+    let rows: Vec<Row> = []
+    rule_rows(mut rows, Rules { notebook: true, sensor: true })
+    assert [r.title.clone() for r in rows] == ["Automation", "Move Brightness Together", "Off", "Same Level", "Keep the Difference",
+        "Built-in Display Off with a Monitor", "Put Displays Back in Place", "Dark Mode in a Dark Room", "Let Links Control Displays"]
+    for row in rows { assert row.selected == (row.title == "Off") && row.depth < 3 }
+    assert rows[3].button == .Some(Button { op: RULE, value: 101 }) && row_identifier(rows[3]) == "bd.rule.1.1"
+    // A desktop Mac has no built-in display and no light sensor. A chosen rule offers its way back.
+    let desk: Vec<Row> = []
+    rule_rows(mut desk, Rules { together: APART, places: true, links: true })
+    assert desk.len() == 7 && desk[1].selected && desk[4].selected && !desk[2].selected
+    assert desk[5].button == .Some(Button { op: RULE, value: 600 }) && desk[6].button == .Some(Button { op: RULE, value: 400 })
+}
+
+test "each display can follow the others or not" {
+    let rows: Vec<Row> = []
+    rule_rows(mut rows, Rules { together: SAME, followers: [Follower { id: 1, name: "Built-in", follows: true }, Follower { id: 5, name: "Dell", follows: false }] })
+    assert rows[5].title == "Displays" && rows[6].selected && !rows[7].selected
+    assert rows[6].button == .Some(Button { op: RULE, display: 1, value: 104 }) && rows[7].button == .Some(Button { op: RULE, display: 5, value: 103 })
+    assert row_identifier(rows[7]) == "bd.rule.1.display.5"
+    // One display has nothing to follow.
+    let one: Vec<Row> = []
+    rule_rows(mut one, Rules { followers: [Follower { id: 1, name: "Built-in", follows: true }] })
+    assert one.len() == 7
+}
+
+test "displays keep the same level or their difference" {
+    assert led_level(40, 0, 0) == 40
+    assert led_level(40, 0, 25) == 65 && led_level(65, 25, 0) == 40
+    // The ends of the range do not wear the difference down.
+    assert led_level(90, 0, 25) == 100 && led_level(10, 25, 0) == 0 && led_level(80, 0, 25) == 100 && led_level(70, 0, 25) == 95
+}
+
+test "automation can be scripted by name" {
+    assert parse(["automation"]) == .Rules
+    assert parse(["automation", "same-brightness", "on"]) == .Tell { action: Button { op: RULE, value: 101 } }
+    assert parse(["automation", "same-brightness", "difference"]) == .Tell { action: Button { op: RULE, value: 102 } }
+    assert parse(["automation", "same-brightness", "5", "off"]) == .Tell { action: Button { op: RULE, display: 5, value: 104 } }
+    assert parse(["automation", "same-brightness", "5", "on"]) == .Tell { action: Button { op: RULE, display: 5, value: 103 } }
+    assert parse(["automation", "built-in-off", "off"]) == .Tell { action: Button { op: RULE, value: 200 } }
+    assert parse(["automation", "arrangement", "on"]) == .Tell { action: Button { op: RULE, value: 601 } }
+    assert parse(["automation", "dark-room", "on"]) == .Tell { action: Button { op: RULE, value: 701 } }
+    for words in ["links maybe", "step on", "links difference", "links 5 on", "same-brightness x on", "same-brightness 5 difference", "links 5 on on"] {
+        assert parse("automation $words".split(" ")) == .Invalid
+    }
+}
+
+test "Dark Mode follows the room, not a passing shadow" {
+    assert room_state(0) == 1 && room_state(15) == 1 && room_state(16) == 0 && room_state(59) == 0 && room_state(60) == 2
+    // One reading is not enough, and the same room is not a change.
+    assert !room_turns(1, 0, 0) && room_turns(1, 1, 0) && !room_turns(1, 1, 1) && room_turns(2, 2, 1)
+    assert !room_turns(0, 0, 1) && !room_turns(2, 1, 1)
+}
+
+test "other displays follow only a real change" {
+    assert worth_following(50, 52) && worth_following(50, 40)
+    assert !worth_following(50, 50) && !worth_following(50, 51) && !worth_following(50, 49)
+}
+
+test "a brightness step is one of four sizes" {
+    assert step_size_of("") == 5 && step_size_of("1") == 1 && step_size_of("10") == 10 && step_size_of("7") == 5
+    assert step_light(Brightness { method: "ddc", percent: 50 }, true, 10) == 60
+    assert step_light(Brightness { method: "ddc", percent: 3 }, false, 10) == 0
+}
+
+test "a display name fits on one line of the menu" {
+    assert clean_name("  Left  ") == "Left" && clean_name("a\tb\nc") == "a b c" && clean_name("") == ""
+    assert clean_name("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") == ""
+    assert parse(["name", "5", "Left"]) == .Name { display: 5, code: 0, text: "Left" }
+    assert parse(["name", "5", "--dry-run"]) == .Invalid
+    assert parse(["name", "5"]) == .Invalid && parse(["name", "x", "Left"]) == .Invalid
+}

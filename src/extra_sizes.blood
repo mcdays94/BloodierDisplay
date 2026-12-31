@@ -1,0 +1,344 @@
+namespace bloodier
+
+// More stops for the Size slider. macOS reads one property list per monitor
+// model from /Library/Displays and offers each size in it at twice the pixels,
+// at every refresh rate. The folder belongs to root, so macOS asks for a
+// password. Turning the monitor off and on in software makes macOS read it.
+priv const FINER: u64 = 39 // 1 adds, 0 removes
+priv const ADD_SIZES: u64 = 3 // These two follow LARGER and SMALLER.
+priv const REMOVE_SIZES: u64 = 4
+priv const OVERRIDES: str = "/Library/Displays/Contents/Resources/Overrides"
+
+@derive(Copy, Eq)
+priv enum ExtraState { None, Offered, Added, Foreign }
+
+@derive(Copy, Eq)
+priv struct Size { width: u64, height: u64 }
+
+// Offered: what a file would add. Added: what our file lists. Both in points,
+// turned the way the display is now.
+priv struct Extra { state: ExtraState = .None, sizes: Vec<Size> = [] }
+
+priv fn hex(n: u32) -> str {
+    if n == 0 { return "0" }
+    let text = ""
+    let started = false
+    for i in 0..8u32 {
+        let digit = ((n >> (28 - 4 * i)) & 15).to_u64()
+        if digit != 0 { started = true }
+        if started { text.push("0123456789abcdef"[digit..digit + 1]) }
+    }
+    text
+}
+
+priv fn override_name(vendor: u32, model: u32) -> str {
+    "DisplayVendorID-${hex(vendor)}/DisplayProductID-${hex(model)}"
+}
+
+// Even steps down from the panel's own size, 16 points or a multiple of it, so
+// that no monitor gets more than 65 stops. macOS drops what the Mac cannot draw.
+priv fn finer_sizes(panel: Mode, modes: Vec<Mode>) -> Vec<Size> {
+    let sizes: Vec<Size> = []
+    let long = std.num.max(panel.pixel_width, panel.pixel_height)
+    let short = std.num.min(panel.pixel_width, panel.pixel_height)
+    let low = std.num.max(900u64, (long + 2) / 3)
+    if short == 0 || long <= low || long > 16384 { return move sizes }
+    let step = 16 * ((long - low - 1) / 1024 + 1)
+    let side = long
+    while side >= low {
+        let other = (side * short + long / 2) / long
+        let s = if panel.pixel_width >= panel.pixel_height { Size { width: side, height: other } }
+                else { Size { width: other, height: side } }
+        if !offers(modes, s) { sizes.push(s) }
+        side -= step
+    }
+    move sizes
+}
+
+// A second mode with the same timing would make saved sizes ambiguous. macOS
+// may round the other side differently.
+priv fn offers(modes: Vec<Mode>, s: Size) -> bool {
+    for m in modes {
+        if m.hidpi && m.width == s.width && m.height + 1 >= s.height && m.height <= s.height + 1 { return true }
+    }
+    false
+}
+
+// Our sizes stay out of the Resolution list, with the plain mode that macOS adds
+// for some of them. The slider has them all.
+priv fn added_size(extra: Extra, m: Mode) -> bool {
+    if extra.state != .Added { return false }
+    for s in extra.sizes {
+        if m.pixel_width == 2 * s.width && m.pixel_height == 2 * s.height &&
+           (m.width == s.width || m.width == m.pixel_width) { return true }
+    }
+    false
+}
+
+// macOS's own entries: width and height in pixels, then 1, big-endian.
+priv fn size_entry(s: Size) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(12)
+    for n in [2 * s.width, 2 * s.height, 1u64] { bytes.push_u32_be(n.to_u32()) }
+    move bytes
+}
+
+priv fn entry_size(b: [u8]) -> Size {
+    Size { width: (b[2].to_u64() * 256 + b[3].to_u64()) / 2, height: (b[6].to_u64() * 256 + b[7].to_u64()) / 2 }
+}
+
+// Sizes in the file describe the panel before any rotation.
+priv fn turned(d: u32) -> bool needs { DisplayAPI } {
+    let angle = DisplayAPI.rotation(d)
+    angle == 90.0 || angle == 270.0
+}
+
+priv fn turn(sizes: Vec<Size>, yes: bool) -> Vec<Size> {
+    [if yes { Size { width: s.height, height: s.width } } else { s } for s in sizes]
+}
+
+priv fn override_file(root: str, d: u32) -> Option<QuartzRef> needs { UI, DisplayAPI } {
+    UI.plist(DisplayAPI.dict_class(), ns("$root/${override_name(DisplayAPI.vendor(d), DisplayAPI.model(d))}"))
+}
+
+// Only a real external monitor on this Mac. The built-in panel reads such a file
+// at startup only.
+priv fn read_extra(s: Screen) -> Extra needs { UI, DisplayAPI } {
+    let d = s.display.id.to_u32()
+    if !blocked_reason(s.display).is_empty() || s.display.built_in || DisplayAPI.vendor(d) == 0 ||
+       DisplayAPI.model(d) == 0 || virtual_id(d) || quartz_machine() != 0 { return Extra {} }
+    let .Some(file) = override_file(OVERRIDES, d) else {
+        let sizes = finer_sizes(s.panel, s.modes)
+        return Extra { state: if sizes.is_empty() { .None } else { .Offered }, sizes: move sizes }
+    }
+    file_extra(file, turned(d))
+}
+
+// Our key holds the number of entries we added after macOS's own.
+priv fn file_extra(file: QuartzRef, turned: bool) -> Extra needs { UI, DisplayAPI } {
+    let mark = quartz_get(file, c"BloodierDisplay")
+    let entries = quartz_get(file, c"scale-resolutions")
+    if mark.raw == 0 || entries.raw == 0 || !UI.is_kind(mark, DisplayAPI.number_class()) ||
+       !UI.is_kind(entries, UI.list_class()) { return Extra { state: .Foreign } }
+    let total = quartz_count(entries)
+    let sizes: Vec<Size> = []
+    for i in total - std.num.min(UI.uint(mark), total)..total {
+        let entry = DisplayAPI.at(entries, i)
+        if !UI.is_kind(entry, DisplayAPI.data_class()) || UI.length(entry) != 12 { continue }
+        let raw = Vec.filled<u8>(12, 0)
+        UI.get_bytes(entry, mut raw[..], 12)
+        sizes.push(entry_size(raw))
+    }
+    Extra { state: .Added, sizes: turn(sizes, turned) }
+}
+
+// macOS reads only the first file it finds. Start from its own for this monitor,
+// which can hold colours as well as sizes.
+priv fn override_text(own: Option<QuartzRef>, vendor: u32, model: u32, sizes: Vec<Size>) -> str needs { UI, DisplayAPI } {
+    let file = own ?? DisplayAPI.dict(DisplayAPI.dict_class())
+    let entries = DisplayAPI.array(DisplayAPI.array_class())
+    let old = quartz_get(file, c"scale-resolutions")
+    if old.raw != 0 && UI.is_kind(old, UI.list_class()) {
+        for i in 0..quartz_count(old) { DisplayAPI.append(entries, DisplayAPI.at(old, i)) }
+    }
+    for s in sizes { DisplayAPI.append(entries, UI.bytes(DisplayAPI.data_class(), size_entry(s), 12)) }
+    let numbers = DisplayAPI.number_class()
+    DisplayAPI.set(file, UI.number(numbers, vendor.to_u64()), quartz_key(c"DisplayVendorID"))
+    DisplayAPI.set(file, UI.number(numbers, model.to_u64()), quartz_key(c"DisplayProductID"))
+    DisplayAPI.set(file, UI.number(numbers, sizes.len()), quartz_key(c"BloodierDisplay"))
+    DisplayAPI.set(file, entries, quartz_key(c"scale-resolutions"))
+    let .Some(data) = UI.encode(UI.plist_class(), file, 100, 0, 0) else { return "" } // XML
+    quartz_text(UI.base64(data, 0))
+}
+
+// These run as root. They hold only hexadecimal IDs and base64 made here, and
+// read no file that another account could have changed.
+priv fn add_command(vendor: u32, model: u32, text: str) -> str {
+    let file = "$OVERRIDES/${override_name(vendor, model)}"
+    let folder = "$OVERRIDES/DisplayVendorID-${hex(vendor)}"
+    "[ ! -e $file ] || exit 73; umask 022; /bin/mkdir -p $folder && echo $text | /usr/bin/base64 -D > $file.new && /bin/mv $file.new $file"
+}
+
+// Leaves no empty folder behind. rmdir stops at the first one still in use.
+priv fn remove_command(vendor: u32, model: u32) -> str {
+    let file = "$OVERRIDES/${override_name(vendor, model)}"
+    let folder = "Displays/Contents/Resources/Overrides/DisplayVendorID-${hex(vendor)}"
+    "/usr/bin/grep -q BloodierDisplay $file || exit 73; /bin/rm $file && cd /Library && { /bin/rmdir -p $folder 2>/dev/null; true; }"
+}
+
+// Runs inside this process, so the password window names BloodierDisplay. macOS
+// checks the password. This app never sees it.
+priv fn as_admin(command: str, reason: str) -> i64 needs { UI, DisplayAPI } {
+    let source = "do shell script \"$command\" with prompt \"$reason\" with administrator privileges"
+    let .Some(script) = UI.script(UI.alloc(UI.script_class()), ns(source)) else { return -1 }
+    defer UI.release(script)
+    let problem = 0u64
+    if UI.run_script(script, mut problem).is_some() { return 0 }
+    let error = quartz_get(QuartzRef { raw: problem }, c"NSAppleScriptErrorNumber")
+    let code = if error.raw == 0 { 0 } else { UI.value(error) }
+    if code == 0 { -1 } else { code }
+}
+
+@derive(Copy)
+priv struct Twin { id: u32, mode: Mode }
+
+// Every connected monitor of this model reads the same file.
+priv fn twins(d: u32) -> Vec<Twin> needs { DisplayAPI } {
+    let result: Vec<Twin> = []
+    for i in 0..platform_count() {
+        let other = platform_tile(i).id.to_u32()
+        if DisplayAPI.builtin(other) != 0 || DisplayAPI.vendor(other) != DisplayAPI.vendor(d) ||
+           DisplayAPI.model(other) != DisplayAPI.model(d) { continue }
+        result.push(Twin { id: other, mode: live_mode(other.to_u64()) })
+    }
+    move result
+}
+
+// Never turn off the only screen someone can see.
+priv fn another_screen(off: Vec<Twin>) -> bool needs { DisplayAPI } {
+    let tiles = [platform_tile(i) for i in 0..platform_count()]
+    stays_lit([t for t in tiles if DisplayAPI.active(t.id.to_u32()) != 0 && !unseen(t.id.to_u32())], off)
+}
+
+priv fn stays_lit(tiles: Vec<Tile>, off: Vec<Twin>) -> bool {
+    for t in tiles { if t.active && !t.mirrored && ![twin.id.to_u64() for twin in off].contains(t.id) { return true } }
+    false
+}
+
+priv fn set_connected(ids: Vec<u32>, on: bool) -> i32 needs { DisplayAPI } {
+    let plan: [u64; 1] = [0]
+    let error = DisplayAPI.begin(mut plan[..])
+    if error != 0 { return error }
+    for d in ids { if error == 0 { error = DisplayAPI.connect(plan[0], d, on) } }
+    quartz_finish(plan[0], error, false)
+}
+
+priv fn pause(seconds: f64) needs { UI, LightAPI } {
+    let end = UI.date(UI.date_class(), seconds)
+    while UI.remaining(end) > 0.0 {
+        UI.until(UI.run_loop(UI.loop_class()), UI.date(UI.date_class(), 0.05))
+        let _ = LightAPI.delay(10000) // The command line may have no run loop source.
+    }
+}
+
+// macOS reads the file as the monitor returns. It leaves the monitor off if this
+// app stops in between, so nothing may come between the two calls. The list of
+// disconnected displays has it until it is back.
+priv fn reconnect(group: Vec<Twin>) -> bool needs { UI, DisplayAPI, LightAPI } {
+    let ids = [twin.id for twin in group]
+    let off = unplugged()
+    for id in ids { off.push(about_to_leave(id.to_u64())) }
+    if !keep_unplugged(off) { return false }
+    defer { let _ = keep_unplugged(unplugged()) }
+    if set_connected(ids, false) != 0 { return false }
+    for _ in 0..4 {
+        // One at a time, so that one that fails cannot keep the others off.
+        let done = true
+        for id in ids { if set_connected([id], true) != 0 { done = false } }
+        if done { break }
+        pause(0.5)
+    }
+    for _ in 0..32 {
+        let ready = true
+        for twin in group { if DisplayAPI.online(twin.id) == 0 || DisplayAPI.active(twin.id) == 0 { ready = false } }
+        if ready { pause(0.6); return true }
+        pause(0.25)
+    }
+    false
+}
+
+// macOS may return with another mode. Put back the one in use, or the nearest
+// size if it was one of ours.
+priv fn put_back(twin: Twin) needs { UI, DisplayAPI, Slots } {
+    let .Some(s) = find_display(twin.id.to_u64()) else { return }
+    if resolve_saved(s.modes, fingerprint(twin.mode)) is .Some(m) {
+        let _ = provide { Quartz } { switch_mode(s, m.id, false, true) }
+        return
+    }
+    s.display.current.millihertz = twin.mode.millihertz
+    let stops = size_stops(s)
+    if stops.is_empty() { return }
+    let nearest = stops[size_position(stops, twin.mode)]
+    s.display.current = live_mode(twin.id.to_u64())
+    let _ = set_size(s, nearest, false)
+}
+
+// Code 3 is a closed password window. Code 4 is saved, but not in use yet.
+priv fn change_extra(s: Screen, add: bool, dry: bool) -> Outcome needs { UI, DisplayAPI, LightAPI, Slots } {
+    let extra = read_extra(s)
+    let name = s.display.name.clone()
+    let d = s.display.id.to_u32()
+    let vendor = DisplayAPI.vendor(d)
+    let model = DisplayAPI.model(d)
+    match extra.state {
+        .None => { return refused("$name has no sizes to add. This works for external monitors only.") },
+        .Foreign => { return refused("Another app already manages the sizes of $name in $OVERRIDES/${override_name(vendor, model)}.") },
+        .Offered if !add => { return refused("$name has no added sizes.") },
+        .Added if add => { return refused("$name already has the added sizes. If they are missing, unplug the monitor and plug it back in.") },
+        _ => (),
+    }
+    if dry {
+        return Outcome { code: 0, message: "Preview only: ${if add { "add" } else { "remove" }} ${extra.sizes.len()} sizes in $OVERRIDES/${override_name(vendor, model)}" }
+    }
+    let command = if add {
+        let own = override_file("/System$OVERRIDES", d)
+        let text = override_text(own, vendor, model, turn(extra.sizes, turned(d)))
+        if text.is_empty() { return refused("Could not prepare the sizes.") }
+        add_command(vendor, model, text)
+    } else { remove_command(vendor, model) }
+    let group = twins(d)
+    let reason = if add { "BloodierDisplay will add sizes for this monitor." }
+                 else { "BloodierDisplay will remove the sizes it added for this monitor." }
+    let code = as_admin(command, reason)
+    if code == -128 { return Outcome { code: 3, message: "Nothing was changed." } }
+    if code != 0 { return refused("macOS did not save the change (error $code).") }
+
+    // The password window can stay open for minutes. Look at the screens again.
+    if platform_scan() <= 0 || !another_screen(group) {
+        return Outcome { code: 4, message: "Unplug $name and plug it back in to ${if add { "use the added sizes" } else { "finish" }}." }
+    }
+    if !reconnect(group) {
+        return refused("$name did not turn back on. Unplug it and plug it back in, or restart the Mac.")
+    }
+    if platform_scan() <= 0 { return refused("Could not read the displays again.") }
+    for twin in group { put_back(twin) }
+    let _ = platform_scan()
+    let .Some(now) = find_display(s.display.id) else { return refused("Could not read $name again.") }
+    let count = size_stops(now).len()
+    if add && count <= size_stops(s).len() {
+        return refused("macOS accepted none of the added sizes for $name. You can remove them again in Display Options.")
+    }
+    Outcome { code: 0, message: "$name now has $count sizes." }
+}
+
+priv fn edit_extra(b: Button) needs { UI, DisplayAPI, LightAPI, Slots } {
+    let .Some(s) = find_display(b.display) else {
+        explain(problem_title(FINER), "The selected display is no longer available.")
+        return
+    }
+    let add = b.value == 1
+    let name = quartz_text(ns(s.display.name))
+    let plug = if another_screen(twins(s.display.id.to_u32())) {
+        "The screen goes black for a moment, as if you unplugged it."
+    } else { "Afterwards, unplug the monitor and plug it back in." }
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    if add {
+        UI.message(alert, ns("Add more sizes for $name?"))
+        UI.info(alert, ns("The Size slider gets finer steps, all sharp. macOS asks for a password, because the sizes go in a system file for every monitor of this model.\n\n$plug You can remove the sizes in Display Options."))
+    } else {
+        UI.message(alert, ns("Remove the added sizes for $name?"))
+        UI.info(alert, ns("The Size slider goes back to the sizes macOS offers. macOS asks for a password to remove the system file.\n\n$plug"))
+    }
+    let _ = UI.add_button(alert, ns(if add { "Add Sizes…" } else { "Remove Sizes…" }))
+    let _ = UI.add_button(alert, ns("Cancel"))
+    if visible_dialog(alert) != 1000 { return }
+    let result = change_extra(s, add, false)
+    if result.code == 0 { let _ = flash(b.display, SIZE_SYMBOL, name, "${size_total(b.display)} sizes") }
+    else if result.code == 4 { explain("One more step", result.message) }
+    else { report_change(b, result) }
+}
+
+priv fn size_total(display: u64) -> u64 needs { UI, DisplayAPI } {
+    if find_display(display) is .Some(s) { return size_stops(s).len() }
+    0
+}

@@ -1,0 +1,184 @@
+namespace bloodier
+
+priv fn sharp(id: u64, width: u64, height: u64, hz: u64) -> Mode {
+    Mode { id, width, height, pixel_width: width * 2, pixel_height: height * 2, millihertz: hz * 1000,
+           usable: true, hidpi: true }
+}
+
+priv fn plain(id: u64, width: u64, height: u64, hz: u64) -> Mode {
+    Mode { pixel_width: width, pixel_height: height, hidpi: false, ..sharp(id, width, height, hz) }
+}
+
+// The modes a 1920 × 1080, 100 Hz Dell reports, hidden ones included.
+priv fn dell() -> Screen {
+    let now = plain(44, 1920, 1080, 100)
+    Screen {
+        display: Display { id: 4, name: "DELL", main: false, built_in: false, active: true, mirrored: false, current: now },
+        modes: [now, plain(45, 1920, 1080, 60), sharp(68, 1920, 1080, 100), sharp(70, 1920, 1080, 60),
+                sharp(65, 1600, 1200, 100), sharp(62, 1600, 900, 100), sharp(63, 1600, 900, 60),
+                sharp(56, 1344, 756, 100), sharp(53, 1280, 960, 100), sharp(50, 1280, 720, 100),
+                sharp(13, 1024, 576, 100), sharp(7, 960, 540, 100), sharp(1, 800, 600, 100),
+                Mode { usable: false, ..sharp(83, 640, 360, 100) }],
+        panel: now,
+    }
+}
+
+priv fn widths(stops: Vec<Mode>) -> Vec<u64> { [m.width for m in stops] }
+
+test "sizes are sharp, in the panel's shape and at the rate in use" {
+    let s = dell()
+    let stops = size_stops(s)
+    assert widths(stops) == [960u64, 1024, 1280, 1344, 1600, 1920]
+    for m in stops { assert m.hidpi && m.millihertz == 100000 }
+    s.display.current = s.modes[1]
+    assert widths(size_stops(s)) == [1600u64, 1920]
+    s.panel = QUARTZ_NO_MODE
+    assert size_stops(s).is_empty()
+}
+
+test "a laptop panel offers its scaled sizes without the shape beside the camera" {
+    let s = dell()
+    s.panel = plain(126, 3024, 1964, 120)
+    s.display.current = sharp(54, 1512, 982, 120)
+    s.modes = [sharp(0, 960, 600, 120), sharp(12, 1024, 665, 120), sharp(24, 1147, 745, 120), sharp(42, 1352, 878, 120),
+               sharp(48, 1512, 945, 120), s.display.current, sharp(66, 1800, 1169, 120)]
+    let stops = size_stops(s)
+    assert widths(stops) == [1024u64, 1147, 1352, 1512, 1800]
+    assert size_position(stops, s.display.current) == 3
+}
+
+test "hiding the notch swaps to the shorter twin and the other sizes follow" {
+    let s = dell()
+    assert notch_twin(s) is .None
+    s.display.built_in = true
+    s.panel = plain(126, 3024, 1964, 120)
+    let tall = sharp(54, 1512, 982, 120)
+    let short = sharp(48, 1512, 945, 120)
+    s.display.current = tall
+    s.modes = [sharp(24, 1147, 745, 120), sharp(18, 1147, 717, 120), sharp(42, 1352, 878, 120), sharp(36, 1352, 845, 120),
+               short, tall, sharp(49, 1512, 945, 60), sharp(66, 1800, 1169, 120), sharp(60, 1800, 1125, 120)]
+    assert notch_twin(s) == .Some(short) && !notch_hidden(s)
+    assert [m.height for m in size_stops(s)] == [745u64, 878, 982, 1169]
+    s.display.current = short
+    assert notch_twin(s) == .Some(tall) && notch_hidden(s)
+    assert [m.height for m in size_stops(s)] == [717u64, 845, 945, 1125]
+    // A monitor has no notch, whatever sizes it offers.
+    s.display.built_in = false
+    assert notch_twin(s) is .None && !notch_hidden(s)
+}
+
+test "a repeated size appears once and an ambiguous ID never does" {
+    let s = dell()
+    s.modes.push(sharp(90, 1600, 900, 100))
+    assert widths(size_stops(s)) == [960u64, 1024, 1280, 1344, 1600, 1920]
+    s.modes.push(sharp(13, 1504, 846, 50))
+    assert widths(size_stops(s)) == [960u64, 1280, 1344, 1600, 1920]
+}
+
+test "a step moves one size and stops at each end" {
+    let s = dell()
+    let stops = size_stops(s)
+    assert size_position(stops, s.display.current) == 5
+    assert size_step(stops, s.display.current, LARGER) == .Some(stops[4])
+    assert size_step(stops, s.display.current, SMALLER) is .None
+    assert size_step(stops, stops[0], LARGER) is .None
+    assert size_step(stops, stops[0], SMALLER) == .Some(stops[1])
+    let between = plain(30, 1400, 1050, 100)
+    assert size_position(stops, between) == 3
+    assert size_step(stops, between, LARGER) == .Some(stops[3])
+    assert size_step(stops, between, SMALLER) == .Some(stops[4])
+}
+
+test "the slider sits in the main menu, above brightness, for each display that has a choice" {
+    let s = dell()
+    s.display.brightness = .Some(Brightness { method: "ddc", percent: 100 })
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    assert [row.kind.clone() for row in rows[..4]] == ["header", "current", "size", "brightness"]
+    assert rows[2].depth == 0 && row_identifier(rows[2]) == "bd.size.4"
+    let scale = rows[2].scale.clone().get()?
+    assert scale.stops.len() == 6 && scale.stops[4] == "1600 × 900"
+    assert scale.position == 5 && scale.current == "1920 × 1080"
+    s.modes = [s.display.current]
+    rows.clear()
+    add_display(mut rows, s)
+    for row in rows { assert row.kind != "size" }
+    s.display.mirrored = true
+    rows.clear()
+    add_display(mut rows, s)
+    for row in rows { assert row.kind != "size" }
+}
+
+test "the slider is built offscreen with one tick per size and its own action" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let rows: Vec<Row> = []
+        add_display(mut rows, dell())
+        assert_builds(rows)
+        let row = rows[2].clone()
+        let view = size_view(controller(), row, row.scale.clone().get()?)
+        let parts = UI.children(view)
+        let slider = DisplayAPI.at(parts, DisplayAPI.count(parts) - 1)
+        assert UI.value(slider) == 5
+        assert get_action(slider).button == Button { op: SIZE, display: 4 }
+        let names = QuartzRef { raw: UI.associated(slider, UI.size_fn().raw()) }
+        assert quartz_count(names) == 6 && quartz_text(DisplayAPI.at(names, 0)) == "960 × 540"
+    }
+}
+
+test "an open menu gets only the rows below a changed group" {
+    let s = dell()
+    s.modes.sort_by { a, b => mode_order(a, b) }
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    for k in 0..rows.len() {
+        if rows[k].title != "Resolution" { continue }
+        let nested = nested_rows(rows, k)
+        assert nested[0].depth == 0 && nested[0].title == "HiDPI"
+        assert rows[k + nested.len() + 1].title == "Refresh Rate"
+        return
+    }
+    assert false
+}
+
+priv layer OneSize: Slots needs { std.sys.Stdio } {
+    fn load(key: str) -> str { if key == "size.v1.A" { return "1600:900:3200:1800:100000" }; "" }
+    fn write(key: str, value: str) -> bool { std.sys.Stdio.eprintln("$key=$value"); true }
+}
+
+test "a remembered size follows later choices and never starts by itself" {
+    provide { std.sys.Stdio.Capture, OneSize } {
+        assert !follow_size("A", sharp(62, 1600, 900, 100))
+        assert !follow_size("B", sharp(56, 1344, 756, 100))
+        assert !follow_size("", sharp(56, 1344, 756, 100)) && !follow_size("A", QUARTZ_NO_MODE)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert follow_size("A", sharp(63, 1600, 900, 60))
+        assert std.sys.Stdio.Capture.stderr_text()? == "size.v1.A=1600:900:3200:1800:60000\n"
+    }
+}
+
+test "size takes one direction or one plain size" {
+    assert parse(["size", "4"]) == Command.Size { display: 4, step: 0, wanted: .None, dry: false, json: false }
+    assert parse(["size", "4", "--json"]) == Command.Size { display: 4, step: 0, wanted: .None, dry: false, json: true }
+    assert parse(["size", "4", "larger"]) == Command.Size { display: 4, step: LARGER, wanted: .None, dry: false, json: false }
+    assert parse(["size", "4", "smaller", "--dry-run"]) == Command.Size { display: 4, step: SMALLER, wanted: .None, dry: true, json: false }
+    assert parse(["size", "4", "1600x900"]) == Command.Size { display: 4, step: 0, wanted: timing_query("1600x900"), dry: false, json: false }
+    for bad in ["1600x900@60", "1600x900:2x", "bigger", "50"] { assert parse(["size", "4", bad.clone()]) == Command.Invalid }
+    assert parse(["size"]) == Command.Invalid && parse(["size", "0"]) == Command.Invalid
+    assert parse(["size", "4", "larger", "--json"]) == Command.Invalid
+}
+
+test "a menu closes only when its own screen shrinks past the slider" {
+    let small = Tile { id: 4, x: 1512, y: 0, width: 960, height: 540, main: false, active: true, mirrored: false }
+    assert left_outside(.Some(Point { x: 500.0, y: 555.0 }), small)
+    assert left_outside(.Some(Point { x: 960.0, y: 100.0 }), small)
+    assert !left_outside(.Some(Point { x: 500.0, y: 400.0 }), small)
+    assert !left_outside(.None, small)
+}
+
+test "a refused size is tried twice and then stays saved" {
+    assert size_state("", "A") == 0 && size_state("5=-A ", "A") == 1 && size_state("1=B 5=!A ", "A") == 2 && size_state("1=B 5=A ", "A") == 3
+    // Opening the menu follows only a display that is done.
+    assert lists("5=A 1=!B ", "5=A", " ") && !lists("5=!A ", "5=A", " ") && !lists("5=-A ", "5=A", " ")
+}

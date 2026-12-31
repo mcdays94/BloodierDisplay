@@ -6,7 +6,7 @@ priv fn safe(args: Vec<str>) -> bool {
     let last = args[args.len() - 1]
     match args[0] {
         "--help" | "list" | "layout" | "menu" | "modes" => true,
-        "brightness" | "dim" | "contrast" | "input" | "favourite" =>
+        "brightness" | "dim" | "contrast" | "input" | "favourite" | "size" =>
             (args.len() == 3 && last == "--json") || last == "--dry-run",
         "set" | "main" | "move" | "mirror" | "unmirror" => last == "--dry-run",
         _ => false,
@@ -50,6 +50,9 @@ priv struct Panel {
 }
 
 @derive(std.Json)
+priv struct Sizes { current: Timing, sizes: Vec<Timing> }
+
+@derive(std.Json)
 priv struct Item { depth: u64, kind: str, display: u64, mode: u64, selected: bool, title: str }
 
 test "no interactive app, preference write, badge or live change in smoke checks" {
@@ -59,6 +62,8 @@ test "no interactive app, preference write, badge or live change in smoke checks
     assert !safe(["set", "7", "1440x900@60:2x"])
     assert !safe(["mirror", "1", "2"])
     assert !safe(["dim", "1", "50"])
+    assert !safe(["size", "1", "larger"])
+    assert !safe(["size", "1", "add"])
     assert !safe(["contrast", "1", "50"])
     assert !safe(["input", "1", "hdmi"])
     assert !safe(["favourite", "1", "2", "save"])
@@ -106,15 +111,21 @@ test "release CLI, AppKit, mode choices, brightness and dry runs agree" {
             let offered = Set.new<u64>()
             let alternative = false
             let sliders = 0u64
+            let scales = 0u64
             let controls = false
             let saved = false
+            let more = false
+            let added = false // Then the lists leave out the sizes this app added.
             let headers = 0u64
             for row in rows {
                 if row.display != d.id { continue }
                 if row.kind == "brightness" { sliders += 1 }
+                if row.kind == "size" { scales += 1 }
                 if row.kind == "monitor" { controls = true }
                 if row.kind == "header" { headers += 1; assert row.title.contains(d.name) }
                 if row.title == "Save Current Mode" { saved = true }
+                if row.title == "Add More Sizes…" { more = true }
+                if row.title == "Remove Added Sizes…" { added = true }
                 if row.kind != "mode" { continue }
                 let _ = offered.insert(row.mode)
                 assert !row.selected || row.mode == d.current.id
@@ -124,13 +135,26 @@ test "release CLI, AppKit, mode choices, brightness and dry runs agree" {
                    !m.usable || m.width == 0 || m.height == 0 || m.pixel_width == 0 ||
                    m.pixel_height == 0 || counts.lookup(m.id) != .Some(1) { continue }
                 let _ = eligible.insert(m.id)
-                assert offered.contains(m.id)
+                assert offered.contains(m.id) || (added && m.id != d.current.id)
                 if !alternative && m.id != d.current.id {
                     assert cli(["set", id.clone(), "${m.id}", "--dry-run"], 0)?.contains("Preview only")
                     alternative = true
                 }
             }
-            assert eligible.len() == offered.len() && headers == 1
+            assert !(more && added) && (!d.built_in || !(more || added))
+            assert (eligible.len() == offered.len() || (added && offered.len() < eligible.len())) && headers == 1
+            if d.active && !d.mirrored {
+                let sizes = std.json.decode<Sizes>(cli(["size", id.clone(), "--json"], 0)?)?.sizes
+                assert (sizes.len() >= 2) == (scales == 1) && scales < 2
+                for m in sizes {
+                    assert (offered.contains(m.id) || added) && m.hidpi && m.millihertz == d.current.millihertz
+                    if m.id == d.current.id || scales == 0 { continue }
+                    assert cli(["size", id.clone(), "${m.width}x${m.height}", "--dry-run"], 0)?.contains("Preview only")
+                }
+                let _ = cli(["size", id.clone(), "1x1", "--dry-run"], 1)?
+                let _ = cli(["size", id.clone(), "add", "--dry-run"], if more { 0 } else { 1 })?
+                let _ = cli(["size", id.clone(), "remove", "--dry-run"], if added { 0 } else { 1 })?
+            }
             if d.brightness is .Some(level) {
                 assert sliders == 1
                 let read = std.json.decode<Level>(cli(["brightness", id.clone(), "--json"], 0)?)?

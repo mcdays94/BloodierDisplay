@@ -295,7 +295,8 @@ pub fn open_app(_owner: u64, _cmd: u64, _sender: u64) {
             let menu = quartz_get(local, c"BDMenu")
             let area = pointer_area()
             if menu.raw == 0 || area.width == 0.0 { return }
-            let _ = UI.popup(menu, .None, move Point { x: area.x + area.width / 2.0 - 150.0, y: area.y + area.height * 0.8 }, .None)
+            // From the top, like the icon's own menu. Two displays fill a laptop screen.
+            let _ = UI.popup(menu, .None, move Point { x: area.x + area.width / 2.0 - 150.0, y: area.y + area.height - 8.0 }, .None)
         }
     }
 }
@@ -313,7 +314,7 @@ priv fn reset_settings() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
     let alert = UI.create(UI.alert_class())
     defer UI.release(alert)
     UI.message(alert, ns("Reset all BloodierDisplay settings?"))
-    UI.info(alert, ns("This clears favourites, shortcuts, sleep rules and the login item, then shows the welcome window again. Display modes, arrangement and brightness stay as they are."))
+    UI.info(alert, ns("This clears favourites, remembered sizes, picture settings, shortcuts, sleep rules and the login item, then shows the welcome window again. Display modes, added sizes, arrangement and brightness stay as they are."))
     let _ = UI.add_button(alert, ns("Cancel"))
     let _ = UI.add_button(alert, ns("Reset"))
     if visible_dialog(alert) != 1001 { return }
@@ -323,19 +324,33 @@ priv fn reset_settings() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
     // A keyboard that kept the redirection must still be put right later.
     let mark = setting(REDIRECTED)
     let domain = quartz_key(APP_ID)
+    let _ = replug()
+    let away = setting(UNPLUGGED) // Displays that did not come back.
     UI.forget(UI.defaults(UI.defaults_class()), domain)
     let _ = UI.sync(domain)
     if !mark.is_empty() { let _ = store_setting(REDIRECTED, mark) }
+    if !away.is_empty() { let _ = store_setting(UNPLUGGED, away) }
+    drop_looks()
     refresh_sleep()
+    watch_room()
+    show_icon()
     close_welcome()
     UI.later(controller(), UI.sel(c"openApp:"), .None, 0.1)
 }
 
-priv fn app_rows(mut rows: Vec<Row>, login: i64) {
-    rows.push(Row { depth: 0, title: "App Options", kind: "group" })
+priv fn app_rows(mut rows: Vec<Row>, login: i64, hidden: u64) {
+    add_row(mut rows, 0, "App Options", "group", 0, false)
     let item = button_row(1, "Open at Login", Button { op: LOGIN, value: if login == 1 { 0 } else { 1 } })
     item.selected = login == 1
     if login == 2 { item.detail = "Waiting for approval in System Settings." }
     rows.push(move item)
+    let icon = button_row(1, "Show Icon in Menu Bar", Button { op: SECTION, value: ICON })
+    icon.selected = !hides(hidden, ICON)
+    rows.push(move icon)
+    add_row(mut rows, 1, "Show in Menu", "group", 0, false)
+    for i in 0..SECTIONS { add_choice(mut rows, 2, section(i), Button { op: SECTION, value: i }, !hides(hidden, i)) }
+    rows.push(button_row(1, "Save Settings to a File…", Button { op: BACKUP }))
+    rows.push(button_row(1, "Load Settings from a File…", Button { op: BACKUP, value: 1 }))
     rows.push(button_row(1, "Reset All Settings…", Button { op: RESET }))
+    add_note(mut rows, 1, "Version $VERSION", "")
 }

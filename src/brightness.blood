@@ -57,9 +57,15 @@ priv fn decode_vcp(reply: [u8], code: u8) -> Option<Reading> {
                     value: reply[8].to_u64() * 256 + reply[9].to_u64() })
 }
 
+// Brightness itself is "ddc", as in the command line's JSON.
+priv fn monitor_method(code: u8) -> str {
+    for method in 4u64..SHADE { if knob_code(method) == code { return knob_name(method) } }
+    "ddc"
+}
+
 priv fn as_level(now: Reading, code: u8) -> Option<Brightness> {
     if now.top == 0 || now.value > now.top { return .None }
-    .Some(Brightness { method: if code == CONTRAST_CODE { "contrast" } else { "ddc" },
+    .Some(Brightness { method: monitor_method(code),
                        percent: (now.value * 100 + now.top / 2) / now.top, raw_max: now.top })
 }
 
@@ -135,21 +141,16 @@ priv fn brightness_for(panel: Panel) -> Option<Brightness> needs { LightIO } {
 
 // Read what a slider or a command controls. The numbers are light_method's.
 priv fn read_method(panel: Panel, method: u64) -> Option<Brightness> needs { LightIO } {
-    if method != 4 { return read_light(panel, method == 3) }
-    if monitor_ready(panel) { read_level(panel.id, CONTRAST_CODE) } else { .None }
+    if method < 4 { return read_light(panel, method == 3) }
+    if monitor_ready(panel) && method < SHADE { read_level(panel.id, knob_code(method)) } else { .None }
 }
 
 priv fn light_method(level: Brightness) -> u64 {
-    match level.method { "native" => 1, "ddc" => 2, "software" => 3, "contrast" => 4, _ => 0 }
+    match level.method { "native" => 1, "ddc" => 2, "software" => 3, _ => knob(level.method) }
 }
 
 priv fn light_title(level: Brightness) -> str {
-    match level.method {
-        "software" => "Software brightness",
-        "ddc" => "Brightness · DDC",
-        "contrast" => "Contrast",
-        _ => "Brightness",
-    }
+    if level.method == "ddc" { "Brightness · DDC" } else { knob_title(light_method(level)) }
 }
 
 priv fn vcp_change(code: u8, value: u64) -> Vec<u8> {
@@ -186,17 +187,19 @@ priv fn adjust(display: u64, level: Brightness, wanted: u64, dry: bool) -> i32 n
     if dry || wanted == level.percent { return wanted.to_i32() }
     match level.method {
         "native" => LightIO.native_level(display, wanted.to_i32()),
-        "ddc" => write_level(display, BRIGHTNESS_CODE, wanted, level.raw_max),
-        "contrast" => write_level(display, CONTRAST_CODE, wanted, level.raw_max),
         "software" => LightIO.overlay(display, wanted.to_i32()),
-        _ => -1,
+        _ => {
+            let code = knob_code(light_method(level))
+            if code == 0 { -1 } else { write_level(display, code, wanted, level.raw_max) }
+        },
     }
 }
 
-priv fn move_slider(display: u64, method: u64, panel: Panel, wanted: u64) -> i32 needs { LightIO } {
+priv fn move_slider(display: u64, method: u64, panel: Panel, wanted: u64, mut old: u64) -> i32 needs { LightIO } {
     if display != panel.id { return -1 }
     let .Some(level) = read_method(panel, method) else { return -1 }
     if light_method(level) != method { return -1 }
+    old = level.percent
     adjust(display, level, wanted, false)
 }
 

@@ -1,0 +1,127 @@
+namespace bloodier
+
+// Any other keys for a shortcut. "chord.v1.ID" keeps the key's code, the Carbon
+// modifiers and the name to show, and shortcut.v1 then says 3.
+priv const RECORD: u64 = 55
+priv const OWN_CHORD: u64 = 3
+
+priv struct Chord { code: u32, held: u32, name: str }
+
+priv fn chord_key(id: u64) -> str { "chord.v1.$id" }
+
+priv fn read_chord(text: str) -> Option<Chord> {
+    let parts = pieces(text, " ")
+    if parts.len() != 3 || parts[2].is_empty() { return .None }
+    let .Some(code) = number(parts[0]) else { return .None }
+    let .Some(held) = number(parts[1]) else { return .None }
+    if code > 127 || !safe_chord(code.to_u32(), held.to_u32()) { return .None }
+    .Some(Chord { code: code.to_u32(), held: held.to_u32(), name: parts[2].clone() })
+}
+
+// F1 to F20, in the keyboard's own numbering.
+priv fn function_key(code: u32) -> u64 {
+    let codes: [u32; 20] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90]
+    for i in 0..20 { if codes[i] == code { return i + 1 } }
+    0
+}
+
+// NSEvent and Carbon number the same four keys differently.
+priv fn carbon_keys(flags: u64) -> u32 {
+    let held = 0u32
+    if (flags & 0x100000) != 0 { held |= 0x100 } // Command
+    if (flags & 0x20000) != 0 { held |= 0x200 } // Shift
+    if (flags & 0x80000) != 0 { held |= 0x800 } // Option
+    if (flags & 0x40000) != 0 { held |= 0x1000 } // Control
+    held
+}
+
+// One held key is not enough, or a shortcut could take over Copy in every app.
+// macOS takes pictures of the screen with Shift-Command-3 to 6.
+priv fn safe_chord(code: u32, held: u32) -> bool {
+    if (held & 0x300) == 0x300 && code >= 20 && code <= 23 { return false }
+    let count = 0u64
+    for key in [0x100u32, 0x200, 0x800, 0x1000] { if (held & key) != 0 { count += 1 } }
+    function_key(code) != 0 || count > 1
+}
+
+// Every other letter shows as it is. The full case table would add 10 KB.
+priv fn capital(letter: str) -> str {
+    let small = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0u64..26 { if small[i..i + 1] == letter { return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i..i + 1].clone() } }
+    letter.clone()
+}
+
+priv fn chord_name(code: u32, held: u32, letter: str) -> str {
+    let name = ""
+    if (held & 0x1000) != 0 { name.push("⌃") }
+    if (held & 0x800) != 0 { name.push("⌥") }
+    if (held & 0x200) != 0 { name.push("⇧") }
+    if (held & 0x100) != 0 { name.push("⌘") }
+    let n = function_key(code)
+    if n != 0 { return "${name}F$n" }
+    let key = match code { 36 => "↩", 48 => "⇥", 49 => "Space", 51 => "⌫", 117 => "⌦", 123 => "←", 124 => "→", 125 => "↓", 126 => "↑", _ => "" }
+    "$name${if key.is_empty() { capital(letter) } else { key }}"
+}
+
+@c_fn("bloodier_record")
+pub fn record_press(_view: u64, _cmd: u64, raw: u64) -> u8 {
+    provide { UI, DisplayAPI } {
+        let event = QuartzRef { raw }
+        let label = quartz_get(quartz_local(), c"BDRecorder")
+        if label.raw == 0 || UI.event_type(event) != 10 { return 0 }
+        let code = UI.key_code(event).to_u32()
+        let held = carbon_keys(UI.flags(event))
+        if held == 0 && (code == 53 || code == 36) { return 0 } // Escape and Return belong to Cancel.
+        let name = chord_name(code, held, quartz_text(UI.letters(event, 0)))
+        if holds(name, " ") || !safe_chord(code, held) {
+            UI.text(label, ns("$name can't be used"))
+            return 1
+        }
+        DisplayAPI.set(quartz_local(), ns("$code $held $name"), quartz_key(c"BDRecorded"))
+        UI.abort(UI.shared(UI.application_class()))
+        1
+    }
+}
+
+priv fn record_keys(id: u64) -> str needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    UI.message(alert, ns("Press the keys for ${shortcut_name(id)}"))
+    UI.info(alert, ns("Hold at least two of ⌃ ⌥ ⇧ ⌘ with another key, or press a function key."))
+    let label = UI.label(UI.label_class(), ns("⌃⌥⇧⌘Space can't be used")) // The widest text.
+    UI.color(label, UI.secondary(UI.color_class()))
+    UI.fit(label)
+    UI.text(label, ns("Waiting for keys…"))
+    UI.accessory(alert, key_view(label, c"BloodierRecorder", UI.record_fn().raw()))
+    let _ = UI.add_button(alert, ns("Cancel"))
+    DisplayAPI.remove(local, quartz_key(c"BDRecorded"))
+    DisplayAPI.set(local, label, quartz_key(c"BDRecorder"))
+    let _ = visible_dialog(alert)
+    DisplayAPI.remove(local, quartz_key(c"BDRecorder"))
+    quartz_text(quartz_get(local, c"BDRecorded"))
+}
+
+// The old keys go first, as they can be the same ones. They come back if macOS
+// or another app holds the new ones.
+priv fn use_chord(id: u64, text: str) -> bool needs { UI, DisplayAPI, ShortcutIO } {
+    if !is_chord(id) || read_chord(text) is .None { return false }
+    let before = setting(chord_key(id))
+    let choice = key_choice(id)
+    if replace_key(id, 0, choice, key_ref(id)) is .None { return false }
+    remember_key(id, 0)
+    if store_setting(chord_key(id), text) && replace_key(id, OWN_CHORD, 0, 0) is .Some(ref) {
+        remember_key(id, ref)
+        return true
+    }
+    let _ = store_setting(chord_key(id), before)
+    if choice != 0 && replace_key(id, choice, 0, 0) is .Some(ref) { remember_key(id, ref) }
+    false
+}
+
+priv fn record_shortcut(id: u64) needs { UI, DisplayAPI, ShortcutIO } {
+    let text = record_keys(id)
+    if text.is_empty() || use_chord(id, text) { return }
+    let name = if read_chord(text) is .Some(c) { c.name.clone() } else { "That combination" }
+    explain(problem_title(SHORTCUT), "$name is taken by macOS or another app. ${shortcut_name(id)} kept its previous setting.")
+}

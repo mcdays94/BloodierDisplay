@@ -1,0 +1,31 @@
+namespace bloodier
+
+// Everything a slider or a command can set, by number. 1 to 3 are the ways to
+// change brightness. 4 to 9 are the monitor's own controls. 10 to 17 change the
+// colour table this Mac applies, so they work on any screen.
+priv const SHADE: u64 = 10
+priv const LAST_KNOB: u64 = 17
+
+priv fn knob_name(method: u64) -> str {
+    match method {
+        4 => "contrast", 5 => "volume", 6 => "sharpness", 7 => "red-gain", 8 => "green-gain", 9 => "blue-gain",
+        10 => "shade", 11 => "tone", 12 => "gamma", 13 => "warmth", 14 => "red", 15 => "green", 16 => "blue", 17 => "boost", _ => "",
+    }
+}
+
+priv fn knob_title(method: u64) -> str {
+    match method {
+        3 => "Software brightness", 4 | 11 => "Contrast", 5 => "Volume", 6 => "Sharpness", 7 | 14 => "Red", 8 | 15 => "Green",
+        9 | 16 => "Blue", 10 => "Extra dimming", 12 => "Gamma", 13 => "Warmth", 17 => "Extra brightness", _ => "Brightness",
+    }
+}
+
+// Monitor Control Command Set codes, called VCP codes.
+priv fn knob_code(method: u64) -> u8 {
+    match method { 2 => BRIGHTNESS_CODE, 4 => CONTRAST_CODE, 5 => 0x62, 6 => 0x87, 7 => 0x16, 8 => 0x18, 9 => 0x1a, _ => 0 }
+}
+
+priv fn knob(name: str) -> u64 {
+    for method in 4..=LAST_KNOB { if knob_name(method) == name { return method } }
+    0
+}

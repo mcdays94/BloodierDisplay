@@ -1,0 +1,125 @@
+namespace bloodier
+
+// "bloodier mcp" lets an AI tool use these commands through the Model Context
+// Protocol. That tool starts it and talks over standard input and output, one
+// JSON message on each line, so nothing listens on the network. Foundation reads
+// the JSON and runs the command, which keeps this app 170 KB smaller.
+priv const TOOL_ABOUT: str = """
+Reads or changes the displays on this Mac. Pass the words after "bloodier" in one of the commands below, one per item, such as ["brightness", "5", "40"]. Start with ["list"], which gives the display IDs. A person has 15 seconds to keep a new resolution, position, rotation or colour mode, or it goes back.
+
+"""
+
+priv extern service AgentAPI {
+    @objc_class("NSJSONSerialization") fn json() -> QuartzRef
+    @objc("JSONObjectWithData:options:error:") fn parsed(cls: QuartzRef, data: QuartzRef, options: u64, problem: u64) -> Option<QuartzRef>
+    @objc("dataWithJSONObject:options:error:") fn written(cls: QuartzRef, value: QuartzRef, options: u64, problem: u64) -> Option<QuartzRef>
+    @objc("initWithData:encoding:") fn string(text: QuartzRef, data: QuartzRef, encoding: u64) -> Option<QuartzRef>
+    @objc("description") fn shown(value: QuartzRef) -> QuartzRef
+    @objc_class("NSString") fn string_class() -> QuartzRef
+    @objc_class("NSTask") fn task_class() -> QuartzRef
+    @objc_class("NSPipe") fn pipe_class() -> QuartzRef
+    @objc("pipe") fn pipe(cls: QuartzRef) -> QuartzRef
+    @objc("fileHandleForReading") fn end(pipe: QuartzRef) -> QuartzRef
+    @objc("readDataToEndOfFile") fn drained(end: QuartzRef) -> QuartzRef
+    @objc("setLaunchPath:") fn set_program(task: QuartzRef, path: QuartzRef)
+    @objc("setArguments:") fn set_words(task: QuartzRef, words: QuartzRef)
+    @objc("setStandardOutput:") fn set_out(task: QuartzRef, pipe: QuartzRef)
+    @objc("setStandardError:") fn set_errors(task: QuartzRef, pipe: QuartzRef)
+    @objc("launch") fn launch(task: QuartzRef)
+    @objc("waitUntilExit") fn wait(task: QuartzRef)
+    @objc("terminationStatus") fn status(task: QuartzRef) -> i32
+}
+
+priv fn data_text(data: QuartzRef) -> str needs { AgentAPI, UI, DisplayAPI } {
+    let .Some(text) = AgentAPI.string(UI.alloc(AgentAPI.string_class()), data, 4) else { return "" }
+    quartz_text(UI.auto(text))
+}
+
+// A message can hold anything. Look inside it only if it is an object.
+priv fn inside(value: QuartzRef, key: std.ffi.CStr) -> QuartzRef needs { UI, DisplayAPI } {
+    if value.raw == 0 || !UI.is_kind(value, QuartzRef { raw: UI.find(c"NSDictionary") }) { return QuartzRef {} }
+    quartz_get(value, key)
+}
+
+priv fn any_text(value: QuartzRef) -> str needs { AgentAPI, DisplayAPI } {
+    if value.raw == 0 { "" } else { quartz_text(AgentAPI.shown(value)) }
+}
+
+// Takes ["brightness", 5, 40] and "brightness 5 40" as well.
+priv fn given_words(value: QuartzRef) -> Vec<str> needs { AgentAPI, UI, DisplayAPI } {
+    if value.raw == 0 { return [] }
+    if UI.is_kind(value, AgentAPI.string_class()) { return pieces(quartz_text(value), " ") }
+    if !UI.is_kind(value, UI.list_class()) { return [] }
+    [any_text(DisplayAPI.at(value, i)) for i in 0..quartz_count(value)]
+}
+
+// Adding sizes needs a password, the app and a live list never return, and
+// settings are written to any file someone names.
+priv fn agent_can(words: Vec<str>) -> bool {
+    if words.is_empty() || words[0] == "mcp" || words[0] == "settings" { return false }
+    if words[0] == "size" && words.len() > 2 && (words[2] == "add" || words[2] == "remove") { return false }
+    match parse(with_ids(words)) { .Invalid => false, .List { watch, .. } => !watch, _ => true }
+}
+
+priv fn run_words(words: Vec<str>) -> str needs { AgentAPI, RuleAPI, UI, DisplayAPI } {
+    let text = "That command can't be used here. Choose one from the tool's description."
+    let failed = true
+    if agent_can(words) && RuleAPI.program(RuleAPI.bundle(QuartzRef { raw: UI.find(c"NSBundle") })) is .Some(program) {
+        let list = DisplayAPI.array(DisplayAPI.array_class())
+        for word in words { DisplayAPI.append(list, ns(word)) }
+        let task = UI.auto(UI.create(AgentAPI.task_class()))
+        let pipe = AgentAPI.pipe(AgentAPI.pipe_class())
+        AgentAPI.set_program(task, program)
+        AgentAPI.set_words(task, list)
+        AgentAPI.set_out(task, pipe)
+        AgentAPI.set_errors(task, pipe)
+        AgentAPI.launch(task)
+        text = data_text(AgentAPI.drained(AgentAPI.end(pipe)))
+        AgentAPI.wait(task)
+        failed = AgentAPI.status(task) != 0
+    }
+    "{\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"isError\":$failed}"
+}
+
+// Empty when the message is only a notice, which gets no answer.
+priv fn answer(message: [u8]) -> str needs { AgentAPI, RuleAPI, UI, DisplayAPI } {
+    let .Some(root) = AgentAPI.parsed(AgentAPI.json(), UI.bytes(DisplayAPI.data_class(), message, message.len()), 0, 0) else { return "" }
+    let id = inside(root, c"id")
+    if id.raw == 0 { return "" }
+    // Foundation writes lists and objects, so take the ID back out of a list.
+    let list = DisplayAPI.array(DisplayAPI.array_class())
+    DisplayAPI.append(list, id)
+    let .Some(name) = AgentAPI.written(AgentAPI.json(), list, 0, 0) else { return "" }
+    let shown = data_text(name)
+    let params = inside(root, c"params")
+    let result = match any_text(inside(root, c"method")) {
+        "initialize" => {
+            let version = any_text(inside(params, c"protocolVersion"))
+            if version.is_empty() { version = "2025-06-18" }
+            "{\"protocolVersion\":${quoted(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"BloodierDisplay\",\"version\":\"$VERSION\"}}"
+        },
+        "ping" => "{}",
+        "tools/list" => "{\"tools\":[{\"name\":\"displays\",\"description\":${quoted("$TOOL_ABOUT$HELP")},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"words\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"words\"]}}]}",
+        "tools/call" => run_words(given_words(inside(inside(params, c"arguments"), c"words"))),
+        _ => "",
+    }
+    let body = if result.is_empty() { "\"error\":{\"code\":-32601,\"message\":\"Unknown method\"}" } else { "\"result\":$result" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${shown[1..shown.len() - 1]},$body}"
+}
+
+priv fn serve_agent() -> u8 needs { AgentAPI, RuleAPI, UI, DisplayAPI, LightAPI, std.sys.Stdio, std.os.Libc } {
+    let waiting = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if (std.sys.Stdio.read_in(mut waiting) ?? 0) == 0 { return 0 }
+        loop {
+            let end = std.bytes.find_byte(waiting, 0, waiting.len(), '\n')
+            if end == waiting.len() { break }
+            let pool = LightAPI.pool()
+            defer LightAPI.drain(pool)
+            let reply = answer(std.bytes.Bytes.view_range(waiting, 0, end))
+            waiting.consume(end + 1)
+            if !reply.is_empty() { line(reply) }
+        }
+        if waiting.len() > 1000000 { return 1 }
+    }
+}

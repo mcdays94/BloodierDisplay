@@ -1,0 +1,285 @@
+namespace bloodier
+
+// Contrast, gamma, warmth and dimming to black for any screen. macOS applies one
+// colour table per display on the way to the panel. The table belongs to this
+// process, so quitting or a crash gives the original picture back.
+priv const PICTURE: u64 = 40 // 0 resets, 1 loads what a command saved, 2 and 3 end or start inverting.
+priv const POSTER: u64 = 100 // Plus the number of steps each colour keeps. 0 keeps them all.
+priv const BLACKOUT: u64 = 41 // 1 on, 0 off. Never saved.
+priv const BLACK: str = "black"
+
+priv fn plain_value(i: u64) -> u64 { match i { 0 | 4 | 5 | 6 => 100, 7 | 8 | 9 => 0, _ => 50 } }
+
+priv fn picture_key(uuid: str) -> str { "picture.v1.$uuid" }
+
+// Eight numbers from 0 to 100, in the order of the knobs from SHADE on. A ninth
+// says whether the colours are inverted, a tenth how many steps they have.
+priv const INVERTED: u64 = 8
+priv const STEPS: u64 = 9
+
+priv fn picture_values(text: str) -> Vec<u64> {
+    let values = [plain_value(i) for i in 0u64..10]
+    let fields = pieces(text, " ")
+    if fields.len() < 8 || fields.len() > 10 { return move values }
+    for i in 0..fields.len() { if number(fields[i]) is .Some(n) && n <= 100 { values[i] = n } }
+    // Something must stay visible, also with a saved picture or a loaded file.
+    // White keeps at least 5% of its light, whatever dims it.
+    let sum = values[4] + values[5] + values[6]
+    if sum < 15 {
+        for i in 4..7 { values[i] = 100 }
+        sum = 300
+    }
+    values[0] = std.num.max(values[0], (1499 + sum) / sum)
+    move values
+}
+
+// Empty for an unchanged picture, so nothing stays saved for it.
+priv fn picture_text(values: Vec<u64>) -> str {
+    let last = 0u64
+    for i in 0..values.len() { if values[i] != plain_value(i) { last = i + 1 } }
+    if last == 0 { return "" }
+    let text = "${values[0]}"
+    for i in 1..std.num.max(last, INVERTED) { text.push(" ${values[i]}") }
+    text
+}
+
+// The table holds red, then green, then blue. Values may pass 1 for extra
+// brightness.
+priv fn shaped(base: Vec<f32>, look: str) -> Vec<f32> needs { DisplayAPI } {
+    let v = [n.to_f64() / 100.0 for n in picture_values(look)]
+    let n = base.len() / 3
+    let slope = DisplayAPI.power(2.0, v[1] * 2.0 - 1.0)
+    let bend = DisplayAPI.power(2.0, 1.0 - v[2] * 2.0)
+    let warm = v[3] * 2.0 - 1.0
+    let tint: [f64; 3] = if warm > 0.0 { [1.0, 1.0 - 0.28 * warm, 1.0 - 0.72 * warm] } else { [1.0 + 0.35 * warm, 1.0 + 0.15 * warm, 1.0] }
+    let shade = if look == BLACK { 0.0 } else { v[0] }
+    let steps = v[STEPS] * 100.0 - 1.0
+    let table = Vec.with_capacity<f32>(base.len())
+    for channel in 0u64..3 {
+        let gain = shade * tint[channel] * v[4 + channel] * (1.0 + v[7] * (BOOST_TOP - 1.0))
+        for i in 0..n {
+            let place = i.to_f64() / (n - 1).to_f64() - 0.5
+            let x = std.num.clamp((if v[INVERTED] > 0.0 { -place } else { place }) * slope + 0.5, 0.0, 1.0)
+            let bent = DisplayAPI.power(x, bend)
+            if steps > 0.0 { bent = (bent * steps).round() / steps }
+            let at = bent * (n - 1).to_f64()
+            let low = std.num.min(at.to_u64(), n - 2)
+            let part = at - low.to_f64()
+            let k = channel * n + low
+            table.push(((base[k].to_f64() * (1.0 - part) + base[k + 1].to_f64() * part) * gain).to_f32())
+        }
+    }
+    move table
+}
+
+priv fn read_table(d: u32) -> Vec<f32> needs { DisplayAPI } {
+    let size = 1024u32
+    let red = Vec.filled<f32>(1024, 0.0)
+    let green = Vec.filled<f32>(1024, 0.0)
+    let blue = Vec.filled<f32>(1024, 0.0)
+    let count = 0u32
+    if DisplayAPI.table(d, size, mut red[..], mut green[..], mut blue[..], mut count) != 0 || count < 2 || count > size { return [] }
+    let all = Vec.with_capacity<f32>(count.to_u64() * 3)
+    for value in red[..count.to_u64()] { all.push(value) }
+    for value in green[..count.to_u64()] { all.push(value) }
+    for value in blue[..count.to_u64()] { all.push(value) }
+    move all
+}
+
+priv fn write_table(d: u32, t: Vec<f32>) -> bool needs { DisplayAPI } {
+    let n = t.len() / 3
+    n > 1 && DisplayAPI.set_table(d, n.to_u32(), t[..n], t[n..2 * n], t[2 * n..]) == 0
+}
+
+// macOS uses values above 1 but reports them as 1.
+priv fn same_table(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let gap = std.num.min(a[i], 1.0f32) - std.num.min(b[i], 1.0f32)
+        if gap > 0.002f32 || gap < -0.002f32 { return false }
+    }
+    true
+}
+
+// What each display wore before, kept for as long as this app changes it.
+priv fn saved_table(d: u32) -> Vec<f32> needs { UI, DisplayAPI } {
+    let .Some(data) = DisplayAPI.get(quartz_local(), ns("BDTable$d")) else { return [] }
+    let size = UI.length(data)
+    let table = Vec.filled<f32>(size / 4, 0.0)
+    DisplayAPI.get_floats(data, mut table[..], size)
+    move table
+}
+
+priv fn look_of(d: u32) -> str needs { UI, DisplayAPI } {
+    quartz_text(DisplayAPI.get(quartz_local(), ns("BDLook$d")) ?? QuartzRef {})
+}
+
+// An empty look puts the original table back.
+priv fn wear(d: u32, look: str) -> bool needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let base = saved_table(d)
+    glow(d, look != BLACK && picture_values(look)[7] > 0)
+    if look.is_empty() {
+        if base.is_empty() { return true }
+        for key in ["BDTable$d", "BDLook$d"] { DisplayAPI.remove(local, ns(key)) }
+        return write_table(d, base)
+    }
+    if base.is_empty() {
+        base = read_table(d)
+        if base.is_empty() { return false }
+        DisplayAPI.set(local, DisplayAPI.floats(DisplayAPI.data_class(), base, base.len() * 4), ns("BDTable$d"))
+    }
+    DisplayAPI.set(local, ns(look), ns("BDLook$d"))
+    write_table(d, shaped(base, look))
+}
+
+priv fn online_displays() -> Vec<u32> needs { DisplayAPI } {
+    let n = quartz_online()
+    if n <= 0 { return [] }
+    let ids = Vec.filled<u32>(n.to_u64(), 0)
+    let count: [u32; 1] = [0]
+    if DisplayAPI.online_ids(n.to_u32(), mut ids[..], mut count[..]) != 0 || count[0].to_i64() != n { return [] }
+    move ids
+}
+
+// Someone must be able to see the way back.
+priv fn lit_elsewhere(d: u32) -> bool needs { UI, DisplayAPI } {
+    for other in online_displays() {
+        if other != d && DisplayAPI.active(other) != 0 && DisplayAPI.mirrored(other) == 0 && look_of(other) != BLACK && !unseen(other) { return true }
+    }
+    false
+}
+
+// macOS puts its own table back when a display changes. Take that as the new
+// original, then apply ours again.
+priv fn refresh_looks() needs { UI, DisplayAPI } {
+    let online = online_displays()
+    drop_missing_glows(online)
+    for d in online {
+        let worn = look_of(d)
+        if worn.is_empty() { continue }
+        if worn == BLACK && !lit_elsewhere(d) { let _ = wear(d, ""); continue }
+        let look = fitting(d, worn)
+        let now = read_table(d)
+        let same = now.is_empty() || same_table(now, shaped(saved_table(d), worn))
+        if same && look == worn { continue }
+        if !same { for key in ["BDTable$d", "BDLook$d"] { DisplayAPI.remove(quartz_local(), ns(key)) } }
+        let _ = wear(d, look)
+    }
+}
+
+// Without range to spare, a saved lift would only turn light greys white.
+priv fn fitting(d: u32, look: str) -> str needs { UI, DisplayAPI } {
+    let v = picture_values(look)
+    if look == BLACK || v[7] == 0 || can_boost(d) { return look.clone() }
+    v[7] = 0
+    picture_text(v)
+}
+
+priv fn drop_looks() needs { UI, DisplayAPI } { for d in online_displays() { let _ = wear(d, "") } }
+
+// The caller holds a fresh scan. Blackout stays until it is turned off.
+priv fn load_picture(display: u64, uuid: str) needs { UI, DisplayAPI } {
+    let d = display.to_u32()
+    if !uuid.is_empty() && look_of(d) != BLACK { let _ = wear(d, fitting(d, setting(picture_key(uuid)))) }
+}
+
+priv fn load_pictures() needs { UI, DisplayAPI } {
+    for i in 0..platform_count() {
+        let id = platform_tile(i).id
+        if platform_valid(id) { load_picture(id, platform_identity(id)) }
+    }
+}
+
+priv fn picture_level(uuid: str, method: u64) -> Brightness needs { UI, DisplayAPI } {
+    Brightness { method: knob_name(method), percent: picture_values(setting(picture_key(uuid)))[method - SHADE],
+                 minimum: if method == SHADE { 5 } else { 0 } }
+}
+
+// The left fifth of a monitor's slider goes below its own 0%, where the Mac
+// darkens the picture instead. The far end leaves it at 25%. The right fifth of
+// an XDR screen's slider goes past 100% and uses the range it has to spare.
+priv const UNDER: i64 = 25
+priv const OVER: i64 = 25
+
+priv fn stretched(method: u64, percent: u64, shade: u64, boost: u64) -> i64 {
+    if method == 2 && percent == 0 { return -std.num.min((102 - shade.to_i64()) / 3, UNDER) }
+    if method < 4 && percent == 100 { 100 + (boost.to_i64() + 3) / 4 } else { percent.to_i64() }
+}
+
+priv fn under_shade(value: i64) -> u64 { (100 + 3 * value).to_u64() }
+priv fn over_boost(value: i64) -> u64 { if value > 100 { ((value - 100) * 4).to_u64() } else { 0 } }
+
+priv fn level_text(value: i64) -> str { if value < 0 { "−${-value}%" } else { "$value%" } }
+
+// What the brightness slider shows for the display's own level.
+priv fn full_level(display: u64, method: u64, percent: u64) -> i64 needs { UI, DisplayAPI } {
+    let v = picture_values(setting(picture_key(platform_identity(display))))
+    stretched(method, percent, v[0], if can_boost(display.to_u32()) { v[BOOST - SHADE] } else { 0 })
+}
+
+priv fn set_part(display: u64, part: u64, level: u64) needs { UI, DisplayAPI, LightAPI } {
+    let uuid = platform_identity(display)
+    if uuid.is_empty() || level == picture_level(uuid, part).percent || (part == BOOST && level > 0 && !can_boost(display.to_u32())) { return }
+    let _ = set_picture(display, uuid, part, level)
+}
+
+// The two ends last while the display's own level stays at 0% or 100%, whatever
+// changes it. Dimming chosen in the Picture menu stays while it is above 0%.
+priv fn set_ends(display: u64, method: u64, old: u64, wanted: i64) needs { UI, DisplayAPI, LightAPI } {
+    if method == 2 && (wanted < 0 || old == 0) { set_part(display, SHADE, if wanted < 0 { under_shade(wanted) } else { 100 }) }
+    set_part(display, BOOST, over_boost(wanted))
+}
+
+// The menu app owns the tables. A command saves the value and tells the app.
+priv fn set_picture(display: u64, uuid: str, method: u64, percent: u64) -> i32 needs { UI, DisplayAPI, LightAPI } {
+    let values = picture_values(setting(picture_key(uuid)))
+    values[method - SHADE] = percent
+    if !store_setting(picture_key(uuid), picture_text(values)) { return -1 }
+    if quartz_get(quartz_local(), c"BDStatus").raw != 0 { load_picture(display, uuid); return percent.to_i32() }
+    if tell_app(Button { op: PICTURE, value: 1 }) == 0 { percent.to_i32() } else { -2 }
+}
+
+priv fn picture_rows(display: u64) -> Vec<Row> needs { UI, DisplayAPI } {
+    let uuid = platform_identity(display)
+    if uuid.is_empty() { return [Row { depth: 0, title: "Unavailable", detail: "macOS reports no unique identity for this display." }] }
+    let rows: Vec<Row> = []
+    let name = screen_name(display)
+    for method in SHADE..BOOST { // Extra brightness is on the main slider.
+        let level = picture_level(uuid, method)
+        rows.push(Row { depth: 0, title: knob_title(method), kind: "brightness", display, detail: name.clone(), brightness: .Some(move level) })
+    }
+    rows.push(separator_row(0))
+    let black = look_of(display.to_u32()) == BLACK
+    let values = picture_values(setting(picture_key(uuid)))
+    let inverted = values[INVERTED] != 0
+    add_choice(mut rows, 0, "Invert Colours", Button { op: PICTURE, display, value: if inverted { 2 } else { 3 } }, inverted)
+    add_row(mut rows, 0, "Fewer Colours", "group", display, values[STEPS] != 0)
+    for n in [0u64, 32, 16, 8, 4, 2] {
+        add_choice(mut rows, 1, if n == 0 { "Off" } else { "$n Steps" }, Button { op: PICTURE, display, value: POSTER + n }, values[STEPS] == n)
+    }
+    if black || lit_elsewhere(display.to_u32()) {
+        add_choice(mut rows, 0, "Black Out This Display", Button { op: BLACKOUT, display, value: if black { 0 } else { 1 } }, black)
+    }
+    if !setting(picture_key(uuid)).is_empty() { rows.push(button_row(0, "Reset Picture", Button { op: PICTURE, display })) }
+    move rows
+}
+
+priv fn edit_picture(b: Button) needs { UI, DisplayAPI, LightAPI } {
+    let d = b.display.to_u32()
+    if quartz_scan().raw == 0 && platform_scan() <= 0 { return }
+    if b.op == PICTURE && b.value == 1 { load_pictures(); return }
+    if b.op == PICTURE {
+        let uuid = platform_identity(b.display)
+        if b.value > 1 {
+            let part = if b.value < POSTER { INVERTED } else { STEPS }
+            if !uuid.is_empty() { let _ = set_picture(b.display, uuid, SHADE + part, b.value - if part == STEPS { POSTER } else { 2 }) }
+            return
+        }
+        if !uuid.is_empty() { let _ = store_setting(picture_key(uuid), ""); load_picture(b.display, uuid) }
+        return
+    }
+    if b.value == 1 && platform_valid(b.display) && lit_elsewhere(d) { let _ = wear(d, BLACK); return }
+    if b.value == 1 { let _ = flash(b.display, PROBLEM, "Blackout", "No other display would stay visible."); return }
+    if look_of(d) == BLACK { let _ = wear(d, ""); load_picture(b.display, platform_identity(b.display)) }
+}

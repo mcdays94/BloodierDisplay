@@ -1,0 +1,413 @@
+namespace bloodier
+
+// Small choices that act on their own later: brightness that moves on several
+// displays, a built-in display that rests while a monitor is connected, places
+// that return, Dark Mode by the light in the room, the size of a brightness
+// step, links from other apps and a kept virtual screen.
+priv const RULE: u64 = 52 // The value is the kind times 100, plus the choice.
+priv const TOGETHER: u64 = 1
+priv const SOLO: u64 = 2
+priv const STEP: u64 = 3
+priv const LINKS: u64 = 4
+priv const KEPT: u64 = 5
+priv const PLACES: u64 = 6
+priv const ROOM: u64 = 7
+priv const AIM: u64 = 8 // The display the keys act on.
+priv const RENAME: u64 = 53
+
+// How brightness moves together, and a display's part in it.
+priv const SAME: u64 = 1
+priv const APART: u64 = 2
+priv const JOIN: u64 = 3
+priv const LEAVE: u64 = 4
+
+priv extern service RuleAPI {
+    @indirect fn watch(fp: u64, display: u32, observer: u64, call: std.ffi.CFn<fn(u64, u64, u64, u64, u64)>) -> i32
+    @indirect fn sensor(fp: u64) -> u64
+    @indirect fn sensed(fp: u64, sensor: u64, kind: i64, options: i32, time: i64) -> u64
+    @indirect fn lux(fp: u64, event: u64, field: i32) -> f64
+    @c_symbol("bloodier_lit") fn lit_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+
+    // Links from other apps. See links.blood.
+    @objc("sharedAppleEventManager") fn events(cls: QuartzRef) -> QuartzRef
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") fn listen(events: QuartzRef, owner: QuartzRef, action: u64, kind: u32, id: u32)
+    @objc("removeEventHandlerForEventClass:andEventID:") fn ignore(events: QuartzRef, kind: u32, id: u32)
+    @objc("paramDescriptorForKeyword:") fn part(event: QuartzRef, key: u32) -> Option<QuartzRef>
+    @objc("stringValue") fn text(part: QuartzRef) -> Option<QuartzRef>
+    @objc("mainBundle") fn bundle(cls: QuartzRef) -> QuartzRef
+    @objc("executablePath") fn program(bundle: QuartzRef) -> Option<QuartzRef>
+    // The list that prints itself again. See main.blood.
+    fn watch_displays(call: std.ffi.CFn<fn(u32, u32, u64)>, info: u64) -> i32 = "CGDisplayRegisterReconfigurationCallback"
+    @c_symbol("bloodier_moved") fn moved_fn() -> std.ffi.CFn<fn(u32, u32, u64)>
+    fn become(path: u64, @ptr words: [u64]) -> i32 = "execv"
+    @objc("UTF8String") fn bytes(text: QuartzRef) -> u64
+    @objc("processInfo") fn process(cls: QuartzRef) -> QuartzRef
+    @objc("arguments") fn typed(process: QuartzRef) -> QuartzRef
+    @objc("launchedTaskWithLaunchPath:arguments:") fn start(cls: QuartzRef, path: QuartzRef, words: QuartzRef) -> QuartzRef
+}
+
+priv fn rule_key(kind: u64) -> str {
+    match kind { TOGETHER => "together.v1", SOLO => "solo.v1", STEP => "step.v1", LINKS => "links.v1", PLACES => "places.on.v1", ROOM => "room.v1", AIM => "aim.v1",
+                 _ => "virtual.keep.v1" }
+}
+
+priv fn rule_name(kind: u64) -> str {
+    match kind { TOGETHER => "same-brightness", SOLO => "built-in-off", PLACES => "arrangement", ROOM => "dark-room", _ => "links" }
+}
+
+priv const NAMED_RULES: [u64; 5] = [TOGETHER, SOLO, PLACES, ROOM, LINKS]
+
+priv fn rule_kind(name: str) -> u64 {
+    for kind in NAMED_RULES { if rule_name(kind) == name { return kind } }
+    0
+}
+
+priv fn rule_on(kind: u64) -> bool needs { UI, DisplayAPI } { setting(rule_key(kind)) == "1" }
+
+priv fn together() -> u64 needs { UI, DisplayAPI } { match setting(rule_key(TOGETHER)) { "1" => SAME, "2" => APART, _ => 0 } }
+
+priv fn step_size_of(saved: str) -> u64 { match saved { "1" => 1, "2" => 2, "10" => 10, _ => 5 } }
+
+priv fn light_step() -> u64 needs { UI, DisplayAPI } { step_size_of(setting(rule_key(STEP))) }
+
+priv fn edit_rule(b: Button) needs { UI, DisplayAPI, LightAPI, LightIO, RuleAPI, LayoutDriver } {
+    let kind = b.value / 100
+    let choice = b.value % 100
+    if b.display != 0 {
+        let uuid = if platform_scan() > 0 { platform_identity(b.display) } else { "" }
+        if uuid.is_empty() || !store_setting(alone_key(uuid), if choice == JOIN { "" } else { "1" }) { warn("Could not save this choice.") }
+        return
+    }
+    let text = if choice == 0 { "" } else if kind == KEPT { virtual_texts() } else { "$choice" }
+    if !store_setting(rule_key(kind), text) { warn("Could not save this choice."); return }
+    match kind {
+        TOGETHER => { if choice == APART { save_gaps() }; start_rules() },
+        SOLO => if choice == 0 { report_change(Button { op: PLUG, value: 1 }, replug()) } else { recheck_rules(0.2) },
+        LINKS => listen_links(choice == 1),
+        PLACES => if choice == 1 && platform_scan() > 0 { keep_places(false) },
+        ROOM => watch_room(),
+        _ => (),
+    }
+}
+
+// The person asked for the display back, so the rule must not switch it off again.
+priv fn bring_back() -> Outcome needs { UI, DisplayAPI, LightAPI } {
+    let _ = store_setting(rule_key(SOLO), "")
+    replug()
+}
+
+priv struct Follower { id: u64, name: str, follows: bool }
+
+priv struct Rules { together: u64 = 0, solo: bool = false, notebook: bool = false, places: bool = false, room: bool = false, sensor: bool = false,
+                    links: bool = false, followers: Vec<Follower> = [] }
+
+priv fn rule_row(mut rows: Vec<Row>, title: str, kind: u64, on: bool, detail: str) {
+    let row = button_row(1, title.clone(), Button { op: RULE, value: kind * 100 + if on { 0 } else { 1 } })
+    row.selected = on
+    row.detail = detail.clone()
+    rows.push(move row)
+}
+
+priv fn rule_rows(mut rows: Vec<Row>, r: Rules) {
+    add_row(mut rows, 0, "Automation", "group", 0, false)
+    add_row(mut rows, 1, "Move Brightness Together", "group", 0, r.together != 0)
+    add_choice(mut rows, 2, "Off", Button { op: RULE, value: TOGETHER * 100 }, r.together == 0)
+    add_choice(mut rows, 2, "Same Level", Button { op: RULE, value: TOGETHER * 100 + SAME }, r.together == SAME)
+    let gap = button_row(2, "Keep the Difference", Button { op: RULE, value: TOGETHER * 100 + APART })
+    gap.selected = r.together == APART
+    gap.detail = "Choose it again to save the levels as they are now."
+    rows.push(move gap)
+    if r.followers.len() > 1 {
+        add_row(mut rows, 2, "Displays", "header", 0, false)
+        for f in r.followers {
+            add_choice(mut rows, 2, f.name.clone(), Button { op: RULE, display: f.id, value: TOGETHER * 100 + if f.follows { LEAVE } else { JOIN } }, f.follows)
+        }
+    }
+    if r.notebook { rule_row(mut rows, "Built-in Display Off with a Monitor", SOLO, r.solo, "It comes back when you unplug the monitor or quit.") }
+    rule_row(mut rows, "Put Displays Back in Place", PLACES, r.places, "Keeps one arrangement for each set of displays.")
+    if r.sensor || r.room { rule_row(mut rows, "Dark Mode in a Dark Room", ROOM, r.room, "Uses the Mac's light sensor. The lid must be open.") }
+    rule_row(mut rows, "Let Links Control Displays", LINKS, r.links, "For example bloodierdisplay://brightness/1/50")
+}
+
+priv fn rule_menu(mut rows: Vec<Row>) needs { UI, DisplayAPI, LightAPI } {
+    let r = Rules { together: together(), solo: rule_on(SOLO), places: rule_on(PLACES), room: rule_on(ROOM),
+                    sensor: has_sensor(), links: rule_on(LINKS) }
+    r.notebook = r.solo
+    for i in 0..platform_count() {
+        let p = platform_panel(i)
+        if p.built_in { r.notebook = true }
+        let uuid = if virtual_id(p.id.to_u32()) { "" } else { platform_identity(p.id) }
+        if !uuid.is_empty() { r.followers.push(Follower { id: p.id, name: screen_name(p.id), follows: setting(alone_key(uuid)).is_empty() }) }
+    }
+    rule_rows(mut rows, r)
+}
+
+// Later calls replace earlier ones, so a drag or a slow fade ends in one write.
+// The timer also runs while the menu is open.
+priv fn follow_later(sel: u64, b: Button, delay: f64) needs { UI, DisplayAPI } {
+    let old = quartz_get(quartz_local(), c"BDFollow")
+    if old.raw != 0 { UI.invalidate(old) }
+    let sender = UI.auto(UI.create(UI.object_class()))
+    keep_action(sender, MenuAction { button: b })
+    let timer = UI.timer(UI.timer_class(), delay, controller(), sel, .Some(sender), false)
+    let main_loop = UI.run_loop(UI.loop_class())
+    UI.add_timer(main_loop, timer, global_string(UI.default_mode()))
+    UI.add_timer(main_loop, timer, global_string(UI.tracking_mode()))
+    DisplayAPI.set(quartz_local(), timer, quartz_key(c"BDFollow"))
+}
+
+priv fn alone_key(uuid: str) -> str { "together.not.v1.$uuid" }
+priv fn gap_key(uuid: str) -> str { "together.gap.v1.$uuid" }
+
+// How many percent brighter than the common level this display stays.
+priv fn gap_of(uuid: str) -> i64 needs { UI, DisplayAPI } { std.num.clamp(signed(setting(gap_key(uuid))) ?? 0, -100, 100) }
+
+priv fn led_level(moved: u64, moved_gap: i64, gap: i64) -> u64 { std.num.clamp(moved.to_i64() - moved_gap + gap, 0, 100).to_u64() }
+
+// The caller holds a fresh scan. The first display sets the common level.
+priv fn save_gaps() needs { UI, DisplayAPI, LightIO } {
+    if quartz_scan().raw == 0 && platform_scan() <= 0 { return }
+    let common: Option<i64> = .None
+    for i in 0..platform_count() {
+        let p = platform_panel(i)
+        let uuid = platform_identity(p.id)
+        let .Some(level) = brightness_for(p) else { continue }
+        if uuid.is_empty() || level.method == "software" { continue }
+        if common is .None { common = .Some(level.percent.to_i64()) }
+        let gap = level.percent.to_i64() - (common ?? 0)
+        let _ = store_setting(gap_key(uuid), if gap == 0 { "" } else { "$gap" })
+    }
+}
+
+priv fn bring_along(display: u64, percent: u64) needs { UI, DisplayAPI } {
+    if known_level(display).is_some() { keep_level(display, percent) }
+    if together() != 0 { follow_later(UI.sel(c"followLight:"), Button { op: LIGHT, display, value: percent }, 0.12) }
+}
+
+// Only levels worth a write count. Reading a level back can round by one.
+priv fn worth_following(last: u64, now: u64) -> bool { if now > last { now - last > 1 } else { last - now > 1 } }
+
+// A timer can run when no action or menu holds a scan. An open menu keeps the
+// one it was built from.
+priv fn borrow_scan() -> bool needs { DisplayAPI } {
+    if busy() { return false }
+    if quartz_get(quartz_local(), c"BDTracking").raw != 0 && quartz_scan().raw != 0 { return true }
+    platform_scan() > 0
+}
+
+priv fn return_scan() needs { DisplayAPI } {
+    if quartz_get(quartz_local(), c"BDTracking").raw == 0 { DisplayAPI.remove(quartz_local(), quartz_key(c"BDQuartz")) }
+}
+
+@c_fn("bloodier_follow")
+pub fn follow_light(_owner: u64, _cmd: u64, timer: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights } {
+            let local = quartz_local()
+            DisplayAPI.remove(local, quartz_key(c"BDFollow"))
+            let .Some(sender) = UI.user_info(QuartzRef { raw: timer }) else { return }
+            let b = get_action(sender).button
+            let mode = together()
+            if mode == 0 || !borrow_scan() { return }
+            defer return_scan()
+            let leader = platform_identity(b.display)
+            if !setting(alone_key(leader)).is_empty() { return }
+            let lead = if mode == APART { gap_of(leader) } else { 0 }
+            for i in 0..platform_count() {
+                let p = platform_panel(i)
+                let uuid = platform_identity(p.id)
+                if virtual_id(p.id.to_u32()) || !setting(alone_key(uuid)).is_empty() { continue }
+                let wanted = if p.id == b.display { b.value } else { led_level(b.value, lead, if mode == APART { gap_of(uuid) } else { 0 }) }
+                // macOS reports the change to the built-in display as if a person made it.
+                if p.built_in { DisplayAPI.set(local, UI.number(DisplayAPI.number_class(), wanted + 1), quartz_key(c"BDTogether")) }
+                if p.id == b.display { continue }
+                let .Some(level) = brightness_for(p) else { continue }
+                if level.method == "software" { continue }
+                let actual = adjust(p.id, level, wanted, false)
+                if actual < 0 { continue }
+                if wanted != level.percent { set_ends(p.id, light_method(level), level.percent, wanted.to_i64()) }
+                if known_level(p.id).is_some() { keep_level(p.id, actual.to_u64()) }
+                show_level(p.id, actual.to_u64())
+            }
+        }
+    }
+}
+
+// A monitor needs about 50 ms to answer. The menu opens with the last level it
+// reported and corrects the slider right after.
+priv fn known_level(display: u64) -> Option<u64> needs { UI, DisplayAPI } {
+    let levels = quartz_get(quartz_local(), c"BDLevels")
+    if levels.raw == 0 { return .None }
+    let .Some(value) = DisplayAPI.get(levels, ns("$display")) else { return .None }
+    .Some(UI.uint(value))
+}
+
+priv fn keep_level(display: u64, percent: u64) needs { UI, DisplayAPI } {
+    if quartz_get(quartz_local(), c"BDStatus").raw == 0 { return }
+    let levels = quartz_get(quartz_local(), c"BDLevels")
+    if levels.raw == 0 {
+        levels = DisplayAPI.dict(DisplayAPI.dict_class())
+        DisplayAPI.set(quartz_local(), levels, quartz_key(c"BDLevels"))
+    }
+    DisplayAPI.set(levels, UI.number(DisplayAPI.number_class(), percent), ns("$display"))
+}
+
+priv fn menu_light(panel: Panel, software_only: bool) -> Option<Brightness> needs { UI, DisplayAPI, LightIO } {
+    let known = if software_only || !monitor_ready(panel) { Option<u64>.None } else { known_level(panel.id) }
+    if known is .Some(percent) && LightIO.overlay(panel.id, -1) == 100 { return .Some(Brightness { method: "ddc", percent }) }
+    let level = read_light(panel, software_only)
+    if level is .Some(now) && now.method == "ddc" { keep_level(panel.id, now.percent) }
+    move level
+}
+
+priv fn check_levels() needs { UI, DisplayAPI } {
+    if quartz_get(quartz_local(), c"BDLevels").raw == 0 { return }
+    let timer = UI.timer(UI.timer_class(), 0.02, controller(), UI.sel(c"checkLevels:"), .None, false)
+    UI.add_timer(UI.run_loop(UI.loop_class()), timer, global_string(UI.tracking_mode()))
+}
+
+@c_fn("bloodier_levels")
+pub fn verify_levels(_owner: u64, _cmd: u64, _timer: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights } {
+            if busy() { return }
+            for i in 0..platform_count() {
+                let id = platform_panel(i).id
+                let .Some(known) = known_level(id) else { continue }
+                if read_level(id, BRIGHTNESS_CODE) is .Some(now) {
+                    if now.percent != known { keep_level(id, now.percent); show_level(id, now.percent) }
+                } else { DisplayAPI.remove(quartz_local(), quartz_key(c"BDLevels")); return }
+            }
+        }
+    }
+}
+
+// Move the other sliders of an open menu too.
+priv fn show_level(display: u64, percent: u64) needs { UI, DisplayAPI } {
+    let sliders = quartz_get(quartz_local(), c"BDSliders")
+    if sliders.raw == 0 { return }
+    let .Some(slider) = DisplayAPI.get(sliders, ns("$display")) else { return }
+    let now = full_level(display, get_action(slider).button.value, percent)
+    UI.set_value(slider, now)
+    UI.text(QuartzRef { raw: UI.associated(slider, UI.slider_fn().raw()) }, ns(level_text(now)))
+}
+
+priv fn remember_slider(display: u64, slider: QuartzRef) needs { UI, DisplayAPI } {
+    let local = quartz_local()
+    let sliders = quartz_get(local, c"BDSliders")
+    if sliders.raw == 0 {
+        sliders = DisplayAPI.dict(DisplayAPI.dict_class())
+        DisplayAPI.set(local, sliders, quartz_key(c"BDSliders"))
+    }
+    DisplayAPI.set(sliders, slider, ns("$display"))
+}
+
+// macOS moves the built-in display by itself, with its keys and its light
+// sensor. It says so, which costs nothing while the level stays the same.
+priv fn start_rules() needs { UI, DisplayAPI, LightAPI, RuleAPI } {
+    let local = quartz_local()
+    if (together() == 0 && quartz_get(local, c"BDGlow").raw == 0) || quartz_get(local, c"BDWatching").raw != 0 { return }
+    let lib = LightAPI.open(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", 5)
+    if lib == 0 { return }
+    let watch = LightAPI.symbol(lib, c"DisplayServicesRegisterForBrightnessChangeNotifications")
+    if watch == 0 { return }
+    for d in online_displays() {
+        if LightAPI.builtin(d) == 0 { continue }
+        let _ = RuleAPI.watch(watch, d, controller().raw, RuleAPI.lit_fn())
+        DisplayAPI.set(local, UI.number(DisplayAPI.number_class(), d.to_u64()), quartz_key(c"BDWatching"))
+    }
+}
+
+@c_fn("bloodier_lit")
+pub fn light_changed(_center: u64, observer: u64, _name: u64, _object: u64, _info: u64) {
+    provide { std.Unsafe } { provide { UI } { if observer != 0 { UI.on_main(QuartzRef { raw: observer }, UI.sel(c"macLight:"), .None, false) } } }
+}
+
+@c_fn("bloodier_mac_light")
+pub fn mac_light(_owner: u64, _cmd: u64, _nothing: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, MacLights, RuleAPI } {
+            start_rules()
+            let watched = quartz_get(quartz_local(), c"BDWatching")
+            if watched.raw == 0 || !borrow_scan() { return }
+            defer return_scan()
+            let display = UI.uint(watched)
+            let level = LightIO.native_level(display, -1)
+            // Turned down by its keys or its light sensor, it needs no extra range.
+            if level >= 0 && level < 100 { set_part(display, BOOST, 0) }
+            let last = quartz_get(quartz_local(), c"BDTogether")
+            if together() == 0 || level < 0 || (last.raw != 0 && !worth_following(UI.uint(last) - 1, level.to_u64())) { return }
+            follow_later(UI.sel(c"followLight:"), Button { op: LIGHT, display, value: level.to_u64() }, 0.4)
+        }
+    }
+}
+
+priv fn recheck_rules(delay: f64) needs { UI, DisplayAPI } {
+    if rule_on(SOLO) { UI.later(controller(), UI.sel(c"applyRules:"), .None, delay) }
+}
+
+@c_fn("bloodier_rules")
+pub fn apply_rules(_owner: u64, _cmd: u64, _sender: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI } {
+            if !rule_on(SOLO) { return }
+            // An open menu or question still needs the displays it started with.
+            if busy() || quartz_get(quartz_local(), c"BDTracking").raw != 0 { recheck_rules(1.0); return }
+            for d in online_displays() {
+                if LightAPI.builtin(d) == 0 || DisplayAPI.active(d) == 0 || DisplayAPI.mirrored(d) != 0 { continue }
+                if lit_elsewhere(d) && platform_scan() > 0 { let _ = unplug(d.to_u64()) }
+                return
+            }
+        }
+    }
+}
+
+priv fn name_key(uuid: str) -> str { "name.v1.$uuid" }
+
+priv fn uuid_text(d: u32) -> str needs { DisplayAPI } {
+    let .Some(uuid) = DisplayAPI.uuid(d) else { return "" }
+    defer DisplayAPI.release(uuid)
+    let .Some(value) = DisplayAPI.uuid_string(0, uuid) else { return "" }
+    defer DisplayAPI.release(value)
+    quartz_text(value)
+}
+
+// A name you chose yourself, or nothing.
+priv fn own_name(d: u32) -> str needs { UI, DisplayAPI } { clean_name(setting(name_key(uuid_text(d)))) }
+
+// Names go into menus and one line of a saved list.
+priv fn clean_name(text: str) -> str {
+    let name = joined(pieces(joined(pieces(text, "\n"), " "), "\t"), " ").trim()
+    if name.len() > 60 { "" } else { name.clone() }
+}
+
+// An input has its own code. Zero is the display itself.
+priv fn rename(display: u64, code: u64, text: str) -> Outcome needs { UI, DisplayAPI } {
+    let uuid = platform_identity(display)
+    if uuid.is_empty() { return refused("The display changed. Choose it again.") }
+    let name = clean_name(text)
+    if name.is_empty() && !text.trim().is_empty() { return refused("Use a name of up to 60 letters.") }
+    if !store_setting(if code == 0 { name_key(uuid) } else { input_key(uuid, code) }, name) { return refused("Could not save the name.") }
+    let what = if code == 0 { "The display" } else { input_name(code) }
+    Outcome { code: 0, message: if name.is_empty() { "$what has its own name again." } else { "$what is now called $name." } }
+}
+
+priv fn ask_name(display: u64, code: u64) needs { UI, DisplayAPI, VirtualAPI } {
+    let own = own_name(display.to_u32())
+    if code != 0 {
+        if platform_scan() <= 0 { return }
+        own = setting(input_key(platform_identity(display), code))
+    }
+    let alert = UI.create(UI.alert_class())
+    defer UI.release(alert)
+    UI.message(alert, ns("Rename ${if code == 0 { screen_name(display) } else { input_name(code) }}"))
+    UI.info(alert, ns("Only BloodierDisplay uses this name. Leave it empty to go back to the old one."))
+    let field = UI.init_view(UI.alloc(UI.label_class()), move rect(0.0, 0.0, 230.0, 24.0))
+    defer UI.release(field)
+    UI.text(field, ns(own))
+    UI.accessibility(field, ns("Name"))
+    VirtualAPI.accessory(alert, field)
+    let _ = UI.add_button(alert, ns("Rename"))
+    let _ = UI.add_button(alert, ns("Cancel"))
+    if visible_dialog(alert) == 1000 { report_change(Button { op: RENAME, display }, rename(display, code, quartz_text(VirtualAPI.value(field)))) }
+}

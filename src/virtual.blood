@@ -1,12 +1,17 @@
 namespace bloodier
 
-// Keep the virtual desktop process-local. No driver, background helper
-// or saved system override. Releasing the last reference disconnects it.
-priv const VIRTUAL_SCREEN: u64 = 31
+// Virtual desktops belong to this process. No driver, background helper or
+// saved system override. Releasing the last reference disconnects one.
+priv const VIRTUAL_SCREEN: u64 = 31 // 1 to 5 add one, 6 brings kept ones back, 11 to 14 remove one. More is a size.
+priv const CUSTOM: u64 = 5
+priv const RETURN: u64 = 6
+priv const REMOVE: u64 = 10
 priv const VIRTUAL_VENDOR: u32 = 0x4244
+priv const MOST_VIRTUAL: u64 = 4
 
+// The slot is the serial number, so macOS remembers a size and a place for each.
 priv fn virtual_product(vendor: u32, model: u32, serial: u32) -> bool {
-    vendor == VIRTUAL_VENDOR && model == 1 && serial == 1
+    vendor == VIRTUAL_VENDOR && model == 1 && serial >= 1 && serial.to_u64() <= MOST_VIRTUAL
 }
 
 priv fn virtual_id(d: u32) -> bool needs { DisplayAPI } {
@@ -21,27 +26,27 @@ priv struct VirtualSpec {
     scale: u64,
 }
 
+// "1440x900@60 2x". The rate and the scale can be left out.
 priv fn virtual_spec(text: str) -> Option<VirtualSpec> {
-    if text.is_empty() || text.len() > 32 { return .None }
-    let tokens = text.trim().split(" ")
-    if tokens.len() > 2 || tokens.is_empty() { return .None }
-    let scale = if tokens.len() == 1 { 1u64 } else if tokens[1] == "2x" { 2u64 } else { return .None }
-    let pair = tokens[0].split("@")
-    if pair.len() != 2 { return .None }
-    let bounds = pair[0].split("x")
-    if bounds.len() != 2 { return .None }
-    let .Some(w) = number(bounds[0]) else { return .None }
-    let .Some(h) = number(bounds[1]) else { return .None }
-    let .Some(hz) = number(pair[1]) else { return .None }
-    if w < 480 || h < 480 || hz < 24 || hz > 120 || w * scale > 4096 ||
-       h * scale > 4096 || w * h * scale * scale > 8847360 { return .None }
-    .Some(VirtualSpec { width: w, height: h, hz, scale })
+    let .Some(q) = timing_query(joined(pieces(text.trim(), " "), ":")) else { return .None }
+    let scale = std.num.max(1u64, q.scale)
+    let rate = q.rate ?? 60000
+    if q.width < 480 || q.height < 480 || rate < 24000 || rate > 120000 || rate % 1000 != 0 || q.width * scale > 4096 ||
+       q.height * scale > 4096 || q.width * q.height * scale * scale > 8847360 { return .None }
+    .Some(VirtualSpec { width: q.width, height: q.height, hz: rate / 1000, scale })
+}
+
+// A command sends the app one number, which holds the whole size.
+priv fn packed(s: VirtualSpec) -> u64 { ((s.width * 10000 + s.height) * 1000 + s.hz) * 10 + s.scale }
+
+priv fn unpacked(n: u64) -> str {
+    "${n / 100000000}x${n / 10000 % 10000}@${n / 10 % 1000}${if n % 10 == 2 { " 2x" } else { "" }}"
 }
 
 priv fn virtual_modes(text: str) -> Option<Vec<VirtualSpec>> {
-    if text.is_empty() || text.len() > 256 { return .None }
+    if text.is_empty() || text.len() > 250 { return .None }
     let specs: Vec<VirtualSpec> = []
-    for token in text.split(",") {
+    for token in pieces(text, ",") {
         let .Some(s) = virtual_spec(token) else { return .None }
         if !specs.is_empty() {
             let first = specs[0]
@@ -136,7 +141,7 @@ priv fn virtual_state(primary: u32, d: u32) -> VirtualCheck needs { DisplayAPI, 
 // descriptor lists a different first timing. Only configure our own new
 // desktop, never another display, and disconnect it on any uncertainty.
 priv fn select_virtual_mode(screen: QuartzRef, spec: VirtualSpec, primary: u32) -> VirtualCheck
-    needs { DisplayAPI, VirtualAPI } {
+    needs { UI, DisplayAPI, VirtualAPI } {
     let d = VirtualAPI.id(screen)
     let start = virtual_state(primary, d)
     if start != .Ready { return start }
@@ -157,17 +162,50 @@ priv fn select_virtual_mode(screen: QuartzRef, spec: VirtualSpec, primary: u32) 
     after
 }
 
-priv fn attach_virtual(specs: Vec<VirtualSpec>) -> bool needs { UI, DisplayAPI, VirtualAPI } {
+// What each slot holds: the screen itself, or the sizes it was made with.
+priv fn virtual_table(key: std.ffi.CStr) -> QuartzRef needs { DisplayAPI } {
+    let local = quartz_local()
+    if quartz_get(local, key).raw == 0 { DisplayAPI.set(local, DisplayAPI.dict(DisplayAPI.dict_class()), quartz_key(key)) }
+    quartz_get(local, key)
+}
+
+priv fn virtual_slot(slot: u64) -> QuartzRef needs { UI, DisplayAPI } {
+    DisplayAPI.get(virtual_table(c"BDVirtual"), ns("$slot")) ?? QuartzRef {}
+}
+
+priv fn free_slot() -> Option<u64> needs { UI, DisplayAPI } {
+    for slot in 1..MOST_VIRTUAL + 1 { if virtual_slot(slot).raw == 0 { return .Some(slot) } }
+    .None
+}
+
+// The sizes of every connected screen in slot order, or nothing without any.
+priv fn virtual_texts() -> str needs { UI, DisplayAPI } {
+    let sizes: Vec<str> = []
+    let some = false
+    for slot in 1..MOST_VIRTUAL + 1 {
+        let on = virtual_slot(slot).raw != 0
+        if on { some = true }
+        sizes.push(if on { quartz_text(DisplayAPI.get(virtual_table(c"BDVirtualModes"), ns("$slot")) ?? QuartzRef {}) } else { "" })
+    }
+    if some { joined(sizes, ";") } else { "" }
+}
+
+// The kept set follows what someone adds or removes, never a quit.
+priv fn keep_virtual() needs { UI, DisplayAPI } {
+    if !setting(rule_key(KEPT)).is_empty() { let _ = store_setting(rule_key(KEPT), virtual_texts()) }
+}
+
+priv fn attach_virtual(specs: Vec<VirtualSpec>, slot: u64) -> bool needs { UI, DisplayAPI, VirtualAPI } {
     if specs.is_empty() { return false }
     let spec = specs[0]
-    if !virtual_available() || quartz_get(quartz_local(), c"BDVirtual").raw != 0 { return false }
+    if !virtual_available() || virtual_slot(slot).raw != 0 { return false }
     let desc = UI.create(QuartzRef { raw: UI.find(c"CGVirtualDisplayDescriptor") })
     defer UI.release(desc)
-    VirtualAPI.name(desc, ns("BloodierDisplay Virtual"))
+    VirtualAPI.name(desc, ns("BloodierDisplay Virtual${if slot == 1 { "" } else { " $slot" }}"))
     VirtualAPI.vendor(desc, VIRTUAL_VENDOR)
     VirtualAPI.product(desc, 1)
-    VirtualAPI.serial(desc, 1)
-    VirtualAPI.serial_number(desc, 1)
+    VirtualAPI.serial(desc, slot.to_u32())
+    VirtualAPI.serial_number(desc, slot.to_u32())
     VirtualAPI.width(desc, (spec.width * spec.scale).to_u32())
     VirtualAPI.height(desc, (spec.height * spec.scale).to_u32())
     VirtualAPI.size(desc, move Point { x: spec.width.to_f64() * 0.254, y: spec.height.to_f64() * 0.254 })
@@ -191,13 +229,15 @@ priv fn attach_virtual(specs: Vec<VirtualSpec>) -> bool needs { UI, DisplayAPI, 
     let .Some(screen) = VirtualAPI.init(obj, desc) else { return false }
     defer UI.release(screen)
     if !VirtualAPI.apply(screen, settings) || VirtualAPI.id(screen) == 0 { return false }
-    DisplayAPI.set(quartz_local(), screen, quartz_key(c"BDVirtual"))
+    DisplayAPI.set(virtual_table(c"BDVirtual"), screen, ns("$slot"))
     true
 }
 
-priv fn detach_virtual() needs { DisplayAPI } {
+// Slot 0 removes them all.
+priv fn detach_virtual(slot: u64) needs { UI, DisplayAPI } {
     DisplayAPI.remove(quartz_local(), quartz_key(c"BDConnecting"))
-    DisplayAPI.remove(quartz_local(), quartz_key(c"BDVirtual"))
+    if slot == 0 { DisplayAPI.remove(quartz_local(), quartz_key(c"BDVirtual")) }
+    else { DisplayAPI.remove(virtual_table(c"BDVirtual"), ns("$slot")) }
 }
 
 // WindowServer can need more than one run-loop turn to publish the modes.
@@ -220,7 +260,9 @@ pub fn virtual_connected(_owner: u64, _cmd: u64, timer: u64) {
         let text = quartz_text(quartz_get(request, c"text"))
         let primary = DisplayAPI.uint(quartz_get(request, c"primary"))
         let attempt = UI.uint(quartz_get(request, c"attempt"))
-        let screen = quartz_get(local, c"BDVirtual")
+        let slot = UI.uint(quartz_get(request, c"slot"))
+        let kind = UI.uint(quartz_get(request, c"kind"))
+        let screen = virtual_slot(slot)
         let result = if screen.raw != 0 && virtual_modes(text) is .Some(specs) {
             select_virtual_mode(screen, specs[0], primary)
         } else { VirtualCheck.Failed }
@@ -228,17 +270,19 @@ pub fn virtual_connected(_owner: u64, _cmd: u64, timer: u64) {
             schedule_check(request, attempt + 1)
             return
         }
-        defer finish_action()
         let menu = quartz_get(local, c"BDTracking")
         if menu.raw != 0 { UI.cancel(menu) }
         DisplayAPI.remove(local, quartz_key(c"BDConnecting"))
         if result == .Ready {
-            if quartz_get(request, c"custom").raw != 0 && !store_setting("virtual.v1", text) {
+            if kind == CUSTOM && !store_setting("virtual.v1", text) {
                 warn("The virtual screen connected, but the custom sizes could not be saved.")
             }
+            if kind == RETURN && return_virtual(slot + 1) { return }
+            if kind != RETURN { keep_virtual() } // One that failed to return stays saved.
+            finish_action()
             return
         }
-        detach_virtual()
+        detach_virtual(slot)
         let reason = match result {
             .Primary => "The main display changed unexpectedly. Check the display arrangement before reconnecting.",
             .Mirrored => "macOS tried to mirror this screen. Only an extended desktop is supported.",
@@ -246,6 +290,7 @@ pub fn virtual_connected(_owner: u64, _cmd: u64, timer: u64) {
             _ => "macOS did not confirm the requested size, scale and refresh rate. Try another mode.",
         }
         explain("Virtual screen disconnected", reason)
+        if kind != RETURN || !return_virtual(slot + 1) { finish_action() }
     }
 }
 
@@ -266,43 +311,74 @@ priv fn virtual_prompt() -> str needs { UI, DisplayAPI, VirtualAPI } {
     quartz_text(VirtualAPI.value(field))
 }
 
+// The rest happens in virtual_connected, once macOS lists the new screen.
+priv fn begin_virtual(text: str, slot: u64, kind: u64) -> bool needs { UI, DisplayAPI, VirtualAPI } {
+    let .Some(specs) = virtual_modes(text) else { return false }
+    let primary = VirtualAPI.primary()
+    if primary == 0 || !attach_virtual(specs, slot) { return false }
+    let request = DisplayAPI.dict(DisplayAPI.dict_class())
+    DisplayAPI.set(virtual_table(c"BDVirtualModes"), ns(text), ns("$slot"))
+    DisplayAPI.set(request, ns(text), quartz_key(c"text"))
+    DisplayAPI.set(request, UI.number(DisplayAPI.number_class(), primary.to_u64()), quartz_key(c"primary"))
+    DisplayAPI.set(request, UI.number(DisplayAPI.number_class(), slot), quartz_key(c"slot"))
+    DisplayAPI.set(request, UI.number(DisplayAPI.number_class(), kind), quartz_key(c"kind"))
+    DisplayAPI.set(quartz_local(), request, quartz_key(c"BDConnecting"))
+    schedule_check(request, 1)
+    true
+}
+
+// Kept screens come back one after another.
+priv fn return_virtual(from: u64) -> bool needs { UI, DisplayAPI, VirtualAPI } {
+    let texts = pieces(setting(rule_key(KEPT)), ";")
+    for slot in from..std.num.min(texts.len(), MOST_VIRTUAL) + 1 { if begin_virtual(texts[slot - 1], slot, RETURN) { return true } }
+    false
+}
+
 priv fn edit_virtual(action: Button) needs { UI, DisplayAPI, VirtualAPI } {
-    if action.value == 0 { detach_virtual(); return }
-    let text = match action.value {
+    let kind = action.value
+    if kind == RETURN { let _ = return_virtual(1); return }
+    if kind > REMOVE && kind <= REMOVE + MOST_VIRTUAL { detach_virtual(kind - REMOVE); keep_virtual(); return }
+    let .Some(slot) = free_slot() else { warn("Disconnect a virtual screen first. There can be $MOST_VIRTUAL."); return }
+    let text = match kind {
         1 => "1280x800@60", 2 => "1920x1080@60", 3 => "1080x1920@60",
-        4 => "1440x900@60 2x", 5 => virtual_prompt(), _ => "",
+        4 => "1440x900@60 2x", CUSTOM => virtual_prompt(), _ => unpacked(kind),
     }
     if text.is_empty() { return }
-    let .Some(specs) = virtual_modes(text) else {
+    if virtual_modes(text) is .None {
         warn("Enter up to eight sizes, largest first, at 24 to 120 Hz. Use the same scale for each. Each side must be at least 480 points and at most 4096 pixels, up to 4096 × 2160 pixels in total.")
         return
     }
-    let primary = VirtualAPI.primary()
-    if primary == 0 || !attach_virtual(specs) { warn("macOS could not connect this virtual screen."); return }
-    let local = quartz_local()
-    let request = DisplayAPI.dict(DisplayAPI.dict_class())
-    DisplayAPI.set(request, ns(text), quartz_key(c"text"))
-    DisplayAPI.set(request, UI.number(DisplayAPI.number_class(), primary.to_u64()), quartz_key(c"primary"))
-    if action.value == 5 { DisplayAPI.set(request, ns("yes"), quartz_key(c"custom")) }
-    DisplayAPI.set(local, request, quartz_key(c"BDConnecting"))
-    schedule_check(request, 1)
+    if !begin_virtual(text, slot, kind) { warn("macOS could not connect this virtual screen.") }
 }
 
 priv fn virtual_menu(mut rows: Vec<Row>) needs { UI, DisplayAPI, VirtualAPI } {
     if !virtual_available() { return }
-    let screen = quartz_get(quartz_local(), c"BDVirtual")
-    let id = if screen.raw != 0 { VirtualAPI.id(screen) } else { 0 }
-    let online = id != 0 && DisplayAPI.online(id) != 0 && virtual_id(id)
-    rows.push(Row { depth: 0, title: "Virtual Screen", kind: "group", selected: online })
-    if screen.raw != 0 {
-        let title = if online { "Disconnect Display #$id" } else { "Remove Offline Virtual Screen" }
-        rows.push(button_row(1, move title, Button { op: VIRTUAL_SCREEN }))
-        return
+    let made: Vec<Row> = []
+    let online = false
+    for slot in 1..MOST_VIRTUAL + 1 {
+        let screen = virtual_slot(slot)
+        if screen.raw == 0 { continue }
+        let id = VirtualAPI.id(screen)
+        let live = id != 0 && DisplayAPI.online(id) != 0 && virtual_id(id)
+        if live { online = true }
+        made.push(button_row(1, if live { "Disconnect Display #$id" } else { "Remove Offline Virtual Screen" },
+                             Button { op: VIRTUAL_SCREEN, value: REMOVE + slot }))
     }
-    rows.push(Row { depth: 1, title: "Extend until quit" })
+    virtual_rows(mut rows, move made, online, !setting(rule_key(KEPT)).is_empty())
+}
+
+priv fn virtual_rows(mut rows: Vec<Row>, move made: Vec<Row>, online: bool, kept: bool) {
+    add_row(mut rows, 0, "Virtual Screens", "group", 0, online)
+    for row in made { rows.push(row.clone()) }
+    if !made.is_empty() {
+        add_choice(mut rows, 1, "Connect When the App Opens", Button { op: RULE, value: KEPT * 100 + if kept { 0 } else { 1 } }, kept)
+        if made.len() >= MOST_VIRTUAL { return }
+        rows.push(separator_row(1))
+    }
+    add_row(mut rows, 1, "Add a Screen", "header", 0, false)
     rows.push(button_row(1, "1280 × 800", Button { op: VIRTUAL_SCREEN, value: 1 }))
     rows.push(button_row(1, "1920 × 1080", Button { op: VIRTUAL_SCREEN, value: 2 }))
     rows.push(button_row(1, "1080 × 1920 · Portrait", Button { op: VIRTUAL_SCREEN, value: 3 }))
     rows.push(button_row(1, "1440 × 900 · HiDPI", Button { op: VIRTUAL_SCREEN, value: 4 }))
-    rows.push(button_row(1, "Custom…", Button { op: VIRTUAL_SCREEN, value: 5 }))
+    rows.push(button_row(1, "Custom…", Button { op: VIRTUAL_SCREEN, value: CUSTOM }))
 }

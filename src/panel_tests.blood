@@ -1,0 +1,68 @@
+namespace bloodier
+
+test "rotation, presets and HDR read, change and preview" {
+    assert parse(["rotate", "5"]) == .Panel { action: Button { op: TURN, display: 5 }, read: true, dry: false }
+    assert parse(["rotate", "5", "270", "--dry-run"]) == .Panel { action: Button { op: TURN, display: 5, value: 270 }, read: false, dry: true }
+    assert parse(["preset", "1", "6"]) == .Panel { action: Button { op: PRESET, display: 1, value: 6 }, read: false, dry: false }
+    assert parse(["hdr", "5", "on"]) == .Panel { action: Button { op: HDR, display: 5, value: 1 }, read: false, dry: false }
+    assert parse(["hdr", "5", "off"]) == .Panel { action: Button { op: HDR, display: 5 }, read: false, dry: false }
+}
+
+test "rotation refuses other angles and unknown words" {
+    for value in ["45", "360", "left", "--dry-run", ""] { assert parse(["rotate", "5", value.clone()]) == .Invalid }
+    assert parse(["hdr", "5", "1"]) == .Invalid
+    assert parse(["preset", "1", "2", "now"]) == .Invalid
+    assert parse(["rotate"]) == .Invalid
+}
+
+test "disconnecting goes through the menu app and reconnecting does not need it" {
+    assert parse(["disconnect", "5"]) == .Tell { action: Button { op: PLUG, display: 5 } }
+    assert parse(["reconnect"]) == .Reconnect
+    assert parse(["reconnect", "5"]) == .Invalid
+    assert for_app(PLUG) && !for_app(TURN) && !for_app(RESET) && !for_app(INPUT)
+}
+
+test "brightness keys carry on past the display's own range and come back the same way" {
+    // Method, level, up, dimming, extra brightness, range to spare, and what moves.
+    for (method, level, up, shade, boost, spare, part) in [
+        (2u64, 0u64, false, 100u64, 0u64, false, SHADE), (2, 0, true, 40, 0, false, SHADE), (2, 60, true, 40, 0, false, SHADE),
+        (2, 5, false, 100, 0, false, 0), (2, 0, true, 100, 0, false, 0),
+        (1, 100, true, 100, 0, true, BOOST), (1, 100, false, 100, 20, true, BOOST), (1, 100, false, 100, 0, true, 0),
+        (1, 95, true, 100, 0, true, 0), (1, 100, true, 100, 0, false, 0), (1, 0, false, 100, 0, true, 0),
+    ] { assert beyond(method, level, up, shade, boost, spare) == part }
+    assert parse(["brightness", "5", "down"]) == .Tell { action: Button { op: LIGHT, display: 5, value: STILL - 1 } }
+    assert parse(["dim", "5", "down"]) == .Invalid && parse(["contrast", "5", "up"]) == .Invalid
+}
+
+test "every new action has a stable name for scripts" {
+    assert row_identifier(button_row(0, "", Button { op: TURN, display: 5, value: 90 })) == "bd.turn.5.90"
+    assert row_identifier(button_row(0, "", Button { op: PLUG, display: 5 })) == "bd.disconnect.5"
+    assert row_identifier(button_row(0, "", Button { op: PLUG, value: 1 })) == "bd.reconnect"
+    assert row_identifier(Row { depth: 0, title: "Screen Setup", kind: "screen", display: 5 }) == "bd.screen.5"
+}
+
+test "colour profiles and the monitor's description have their own commands" {
+    assert parse(["profile", "5"]) == .Panel { action: Button { op: PROFILE, display: 5 }, read: true, dry: false }
+    assert parse(["profile", "5", "0"]) == .Panel { action: Button { op: PROFILE, display: 5 }, read: false, dry: false }
+    assert parse(["edid", "5"]) == .Edid { display: 5 } && parse(["edid"]) == .Invalid
+    assert hex_text([0, 255, 16]) == "00ff10"
+    assert hex_text(Vec.filled<u8>(17, 7)).split("\n").len() == 2
+}
+
+test "appearance switches need a known name and on or off" {
+    assert parse(["appearance"]) == .Appearance { value: 0 }
+    assert parse(["appearance", "night-shift", "on"]) == .Appearance { value: 5 }
+    assert parse(["appearance", "dark-mode", "off"]) == .Appearance { value: 2 } && parse(["appearance", "auto-brightness", "on"]) == .Appearance { value: 9 }
+    assert parse(["appearance", "dark-mode"]) == .Invalid && parse(["appearance", "sepia", "on"]) == .Invalid
+}
+
+test "a switched-off display is found again by its number or its identity" {
+    let text = away_text([Away { id: 1, name: "Built-in", uuid: "LAP", built_in: true }, Away { id: 5, name: "DELL", uuid: "D" }, Away { id: 7, name: "LG" }])
+    assert text == "1\tBuilt-in\tLAP\t1\n5\tDELL\tD\n7\tLG\t"
+    let all = away_names(text, [], [])
+    assert all.len() == 3 && all[0].built_in && !all[1].built_in && all[1].uuid == "D" && all[2].name == "LG"
+    assert away_names(text, [5], ["D"]).len() == 2 // Back under its old number.
+    assert away_names(text, [9], ["D"]).len() == 2 // Back under a new one.
+    assert away_names(text, [9], [""]).len() == 3 // Two without an identity are not the same.
+    for bad in ["", "5", "5\tDELL", "x\tDELL\tD", "0\tDELL\tD"] { assert away_names(bad, [], []).is_empty() }
+}

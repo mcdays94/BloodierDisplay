@@ -182,7 +182,7 @@ priv fn track_drag(surface: QuartzRef, event: QuartzRef) needs { UI, DisplayAPI 
             let dy = down.y - point.y
             let candidate = if dx * dx + dy * dy < 16.0 { Placement { display: 0 } }
                 else { nearest(tiles, t.id, t.x + (dx / map.scale).round().to_i64(),
-                               t.y + (dy / map.scale).round().to_i64(), mut preview[..]) }
+                               t.y + (dy / map.scale).round().to_i64(), (6.0 / map.scale).to_i64(), mut preview[..]) }
             if candidate != choice {
                 choice = candidate
                 if choice.display != 0 {

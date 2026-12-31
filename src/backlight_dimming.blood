@@ -1,7 +1,8 @@
 namespace bloodier
 
-// The CLI can send only this five-word software request. Hardware operations
-// always run in the calling process and are never exposed by the port.
+// The CLI sends this five-word request to dim, or one of a few menu actions that
+// must outlive the command. Hardware operations always run in the calling
+// process and are never exposed by the port.
 @repr(C) @derive(Copy)
 priv struct BacklightRequest {
     display: u32 = 0,
@@ -106,9 +107,10 @@ priv fn backlight_dim(shades: BacklightRef, q: BacklightRequest) -> i32 needs { 
 pub fn backlight_receive(port: u64, op: i32, data: u64, info: u64) -> u64 {
     provide { std.Unsafe } {
         provide { LightAPI } {
-            if op != 1 { return 0 }
             let pool = LightAPI.pool()
             defer LightAPI.drain(pool)
+            if op == 2 { return LightAPI.response_data(0, [provide { UI, DisplayAPI } { accept_action(data) }], 4) }
+            if op != 1 { return 0 }
             let .Some(q) = backlight_request(data) else { return 0 }
             let .Some(shades) = backlight_shades() else { return 0 }
             if port != LightAPI.saved(shades, LightAPI.callback().raw()) { return 0 }
@@ -201,6 +203,49 @@ priv fn backlight_remote(q: BacklightRequest) -> i32 needs { LightAPI } {
     let result = -1i32
     LightAPI.response(reply, move BacklightRange { length: 4 }, mut result)
     if result >= 10 && result <= 100 { result } else { -1 }
+}
+
+priv fn for_app(op: u64) -> bool { op == PICTURE || op == BLACKOUT || op == PLUG || op == LIGHT || op == CAPTURE || op == RULE || op == VIRTUAL_SCREEN || op == BACKUP }
+
+// Why the app would do nothing, so that a script hears it too: 1 without another
+// visible display, 2 without a picture, 3 for a mirrored display.
+priv fn pointless(b: Button) -> i32 needs { UI, DisplayAPI } {
+    let cover = b.op == CAPTURE && b.value > FILL
+    let d = (if cover { b.value - FILL } else { b.display }).to_u32()
+    if (cover || (b.op == PLUG && b.value == 0) || (b.op == BLACKOUT && b.value == 1)) && !virtual_id(d) {
+        if !lit_elsewhere(d) { return 1 }
+        if DisplayAPI.mirrored(d) != 0 { return 3 }
+    }
+    if b.op == CAPTURE && b.value != PICK && live_view().raw == 0 { 2 } else { 0 }
+}
+
+// Actions that belong to the running menu bar app.
+priv fn accept_action(data: u64) -> i32 needs { UI, DisplayAPI } {
+    if data == 0 || UI.length(QuartzRef { raw: data }) != std.mem.size_of<MenuAction>() { return -1 }
+    let action = MenuAction {}
+    UI.read(QuartzRef { raw: data }, mut action, std.mem.size_of<MenuAction>())
+    if !for_app(action.button.op) || busy() { return -1 }
+    let problem = pointless(action.button)
+    if problem != 0 { return problem }
+    let sender = UI.auto(UI.create(UI.object_class()))
+    keep_action(sender, MenuAction { button: action.button })
+    queue_action(sender)
+    0
+}
+
+priv fn tell_app(b: Button) -> i32 needs { LightAPI, UI, DisplayAPI } {
+    let port = LightAPI.remote(0, backlight_port_name())
+    if port == 0 { return -1 }
+    defer LightAPI.release(port)
+    let data = UI.data(DisplayAPI.data_class(), MenuAction { button: b }, std.mem.size_of<MenuAction>())
+    let reply = 0u64
+    let status = LightAPI.send(port, 2, data.raw, 0.25, 1.0, backlight_mode(LightAPI.default_mode()), mut reply)
+    if reply == 0 { return -1 }
+    defer LightAPI.release(reply)
+    if status != 0 || LightAPI.length(reply) != 4 { return -1 }
+    let result = -1i32
+    LightAPI.response(reply, move BacklightRange { length: 4 }, mut result)
+    result
 }
 
 priv fn platform_software_light(display: u64, percent: i32) -> i32 needs { LightAPI, DisplayAPI } {

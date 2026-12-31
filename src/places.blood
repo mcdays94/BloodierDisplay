@@ -1,0 +1,175 @@
+namespace bloodier
+
+// "Put Displays Back in Place" keeps one arrangement for each set of displays.
+// It returns when that set is connected again and when the app opens.
+
+// Two or three words. The general sort costs 10 KB of program.
+priv fn ordered(move words: Vec<str>) -> Vec<str> {
+    for i in 1..words.len() {
+        for k in 0..i { if words[i] < words[k] { words.swap(i, k) } }
+    }
+    move words
+}
+
+// Display IDs change between connections, so the key names the UUIDs. macOS
+// lists the main display first.
+priv fn places_key(ids: Vec<str>) -> str { "places.v1.${joined(ordered(ids.clone()), "+")}" }
+
+priv fn signed(text: str) -> Option<i64> {
+    if text.starts_with("-") { return .Some(-number(text[1..])?.to_i64()) }
+    .Some(number(text)?.to_i64())
+}
+
+priv fn places_text(ids: Vec<str>, tiles: [Tile]) -> str {
+    joined(["${ids[i]}=${tiles[i].x}:${tiles[i].y}:${tiles[i].width}:${tiles[i].height}" for i in 0..tiles.len()], " ")
+}
+
+priv fn read_place(entry: str, id: u64) -> Option<Tile> {
+    let part = pieces(entry, "=")
+    if part.len() != 2 { return .None }
+    let n: Vec<i64> = []
+    for field in pieces(part[1], ":") { n.push(signed(field)?) }
+    if n.len() != 4 { return .None }
+    .Some(Tile { id, x: n[0], y: n[1], width: n[2], height: n[3], main: n[0] == 0 && n[1] == 0, active: true, mirrored: false })
+}
+
+// The saved positions in the order of the displays that are connected now.
+priv fn saved_places(text: str, ids: Vec<str>, now: [Tile]) -> Option<Vec<Tile>> {
+    let entries = pieces(text, " ")
+    if entries.len() != now.len() || ids.len() != now.len() { return .None }
+    let result = Vec.with_capacity<Tile>(now.len())
+    for i in 0..now.len() {
+        for entry in entries {
+            if entry.starts_with("${ids[i]}=") { result.push(read_place(entry, now[i].id)?); break }
+        }
+        if result.len() != i + 1 { return .None }
+    }
+    settled(result, now)
+}
+
+// Keep a shared top, centre or bottom. Anything else moves with the size.
+priv fn shifted(was: i64, size: i64, base: i64, new_size: i64, new_base: i64) -> i64 {
+    if was == 0 { return 0 }
+    if was == base - size { return new_base - new_size }
+    if (was * 2 - (base - size)).abs() < 2 { return (new_base - new_size) / 2 }
+    if was < 0 { was * new_size / size } else { was * new_base / base }
+}
+
+priv fn beside(old: Tile, base: Tile, now: Tile, anchor: Tile) -> Tile {
+    let t = now
+    if spans(old, base).0 == 0 {
+        t.x = if old.x < base.x { anchor.x - t.width } else { anchor.x + anchor.width }
+        t.y = anchor.y + shifted(old.y - base.y, old.height, base.height, t.height, anchor.height)
+    } else {
+        t.x = anchor.x + shifted(old.x - base.x, old.width, base.width, t.width, anchor.width)
+        t.y = if old.y < base.y { anchor.y - t.height } else { anchor.y + anchor.height }
+    }
+    t
+}
+
+// A display can come back with another size. Each one then keeps the edge it
+// shared, starting from the main display.
+priv fn settled(saved: Vec<Tile>, now: [Tile]) -> Option<Vec<Tile>> {
+    if !valid_layout(saved) { return .None }
+    let result = saved.clone()
+    let same = true
+    for i in 0..now.len() {
+        if saved[i].width != now[i].width || saved[i].height != now[i].height { same = false }
+        result[i].width = now[i].width
+        result[i].height = now[i].height
+    }
+    if same { return .Some(move result) }
+    let placed = [t.main for t in saved]
+    for _ in 1..saved.len() {
+        for i in 0..saved.len() {
+            for j in 0..saved.len() {
+                if placed[i] || !placed[j] || !edge_contact(saved[i], saved[j]) { continue }
+                result[i] = beside(saved[i], saved[j], result[i], result[j])
+                placed[i] = true
+            }
+        }
+    }
+    if valid_layout(result) { .Some(move result) } else { .None }
+}
+
+priv fn place_again(before: [Tile], after: [Tile]) -> i32 needs { LayoutDriver } {
+    let moved = LayoutDriver.apply(before, after, false)
+    if moved != 0 { return moved }
+    let kept = LayoutDriver.apply(after, after, true)
+    if kept != 0 { let _ = LayoutDriver.apply(after, before, false) }
+    kept
+}
+
+// The displays online now. A display that drops out and returns gets a new ID.
+priv fn set_name() -> str needs { DisplayAPI } { joined(ordered(["$d" for d in online_displays()]), " ") }
+
+// BDSet names the set whose places are settled. Without it, the next check puts
+// the saved ones back instead of saving the current ones.
+priv fn recheck_places(delay: f64) needs { UI, DisplayAPI } {
+    if !rule_on(PLACES) { return }
+    let local = quartz_local()
+    if set_name() != quartz_text(quartz_get(local, c"BDSet")) { DisplayAPI.remove(local, quartz_key(c"BDSet")) }
+    // Several notices arrive together. Wait until the last one has settled.
+    let old = quartz_get(local, c"BDPlaces")
+    if old.raw != 0 { UI.invalidate(old) }
+    let timer = UI.timer(UI.timer_class(), delay, controller(), UI.sel(c"checkPlaces:"), .None, false)
+    UI.add_timer(UI.run_loop(UI.loop_class()), timer, global_string(UI.default_mode()))
+    DisplayAPI.set(local, timer, quartz_key(c"BDPlaces"))
+}
+
+// Whether a display has another size than in the text.
+priv fn resized(text: str, tiles: [Tile]) -> bool {
+    for t in tiles { if !holds("$text ", ":${t.width}:${t.height} ") { return true } }
+    false
+}
+
+// The caller holds a fresh scan.
+priv fn keep_places(restore: bool) needs { UI, DisplayAPI, LayoutDriver } {
+    let now = desktop()
+    let ids: Vec<str> = []
+    for t in now { ids.push(platform_identity(t.id)) }
+    if now.len() < 2 || ids.contains("") || !valid_layout(now) { return }
+    let key = places_key(ids)
+    let saved = setting(key)
+    let text = places_text(ids, now)
+    let local = quartz_local()
+    let wrong = quartz_text(quartz_get(local, c"BDMisplaced"))
+    if !restore || saved.is_empty() {
+        // Places that macOS chose over the saved ones are not worth keeping, also
+        // when a change of size moves them.
+        if text != saved && text != wrong {
+            if !wrong.is_empty() && resized(wrong, now) { DisplayAPI.set(local, ns(text), quartz_key(c"BDMisplaced")) }
+            else {
+                let _ = store_setting(key, text)
+                DisplayAPI.remove(local, quartz_key(c"BDMisplaced"))
+            }
+        }
+    } else if text != saved {
+        let error = 1
+        if saved_places(saved, ids, now) is .Some(wanted) { error = if wanted == now { 0 } else { place_again(now, wanted) } }
+        // -1 means the displays changed again. Another notice follows.
+        if error == -1 { return }
+        DisplayAPI.remove(local, quartz_key(c"BDMisplaced"))
+        if error != 0 {
+            let _ = platform_scan() // They may have moved halfway.
+            let late = desktop()
+            DisplayAPI.set(local, ns(places_text([platform_identity(t.id) for t in late], late)), quartz_key(c"BDMisplaced"))
+        }
+    }
+    DisplayAPI.set(local, ns(set_name()), quartz_key(c"BDSet"))
+}
+
+@c_fn("bloodier_places")
+pub fn check_places(_owner: u64, _cmd: u64, _timer: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, Desktop } {
+            let local = quartz_local()
+            DisplayAPI.remove(local, quartz_key(c"BDPlaces"))
+            if !rule_on(PLACES) { return }
+            if busy() || quartz_get(local, c"BDTracking").raw != 0 { recheck_places(1.0); return }
+            start_action()
+            defer finish_action()
+            if platform_scan() > 0 { keep_places(quartz_get(local, c"BDSet").raw == 0) }
+        }
+    }
+}

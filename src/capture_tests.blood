@@ -1,0 +1,46 @@
+namespace bloodier
+
+test "the picture keeps its shape in any window" {
+    let wide = fitted(Point { x: 1600.0, y: 900.0 }, Point { x: 1000.0, y: 1000.0 }, 0)
+    assert wide.x == 900.0 && wide.y == 900.0
+    // A quarter turn swaps the sides, so the layer itself stays unturned in size.
+    let turned = fitted(Point { x: 900.0, y: 1600.0 }, Point { x: 1600.0, y: 900.0 }, 1)
+    assert turned.x == 1600.0 && turned.y == 900.0
+    let empty = fitted(Point { x: 10.0, y: 20.0 }, Point { x: 0.0, y: 0.0 }, 2)
+    assert empty.x == 10.0 && empty.y == 20.0
+}
+
+test "a box over the picture finds the same part however it is turned" {
+    let space = Point { x: 400.0, y: 300.0 }
+    // The picture is 400 by 200 in a window with 50 points of black above and below.
+    let size = fitted(space, Point { x: 800.0, y: 400.0 }, 0)
+    let corner = picked_point(Point { x: 0.0, y: 50.0 }, space, size, false, 0)
+    assert corner.x == 0.0 && corner.y == 0.0
+    let above = picked_point(Point { x: 100.0, y: 300.0 }, space, size, false, 0)
+    assert above.x == 0.25 && above.y == 1.0
+    assert picked_point(Point { x: 100.0, y: 150.0 }, space, size, true, 0).x == 0.75
+    // Half a turn puts the left end on the right, and a flip puts it back.
+    assert picked_point(Point { x: 100.0, y: 150.0 }, space, size, false, 2).x == 0.75
+    assert picked_point(Point { x: 100.0, y: 150.0 }, space, size, true, 2).x == 0.25
+    // A quarter turn clockwise moves the left end of the picture to the top.
+    let tall = Point { x: 300.0, y: 600.0 }
+    let turned = picked_point(Point { x: 150.0, y: 600.0 }, tall, fitted(tall, Point { x: 800.0, y: 400.0 }, 1), false, 1)
+    assert turned.x == 0.0 && turned.y == 0.5
+}
+
+test "a second crop counts from the first one" {
+    let once = cropped(rect(0.0, 0.0, 1.0, 1.0), Point { x: 0.75, y: 0.5 }, Point { x: 0.25, y: 0.0 })
+    assert once.x == 0.25 && once.y == 0.0 && once.width == 0.5 && once.height == 0.5
+    let twice = cropped(once, Point { x: 0.5, y: 0.5 }, Point { x: 1.0, y: 1.0 })
+    assert twice.x == 0.5 && twice.y == 0.25 && twice.width == 0.25 && twice.height == 0.25
+}
+
+test "picture in picture takes known words or a display" {
+    assert parse(["pip", "crop"]) == .Tell { action: Button { op: CAPTURE, value: CROP } }
+    assert parse(["pip", "15fps"]) == .Tell { action: Button { op: CAPTURE, value: PACE + 2 } } && PACES[2] == 15
+    assert PACE + PACES.len() <= FILL
+    assert parse(["pip"]) == .Tell { action: Button { op: CAPTURE, value: PICK } }
+    assert parse(["pip", "flip"]) == .Tell { action: Button { op: CAPTURE, value: FLIP } }
+    assert parse(["pip", "5"]) == .Tell { action: Button { op: CAPTURE, value: FILL + 5 } }
+    assert parse(["pip", "mirror"]) == .Invalid && parse(["pip", "0"]) == .Invalid && parse(["pip", "5", "5"]) == .Invalid
+}

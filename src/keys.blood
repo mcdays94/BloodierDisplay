@@ -1,13 +1,21 @@
 namespace bloodier
 
-// Physical ANSI positions: minus, equals, 1, 2, 3, 4, 5.
+// Physical ANSI positions: minus, equals, 1 to 5, [ and ] for size, comma, full
+// stop and slash for a monitor's volume, then M for the menu and B for black.
 // Carbon registers only the chosen chords, and F14 and F15 while
 // media_keys.blood sends the Mac's own brightness keys there.
 priv const KEY_SIGNATURE: u32 = 0x42447370 // BDsp
-priv const KEY_COUNT: u64 = 7
+priv const LARGER_KEY: u64 = 10 // 8 and 9 are the Mac's own brightness keys.
+priv const SPACE_KEY: u64 = 11
+priv const QUIETER_KEY: u64 = 12
+priv const LOUDER_KEY: u64 = 13
+priv const MUTE_KEY: u64 = 14
+priv const MENU_KEY: u64 = 15
+priv const BLACK_KEY: u64 = 16
+priv const KEY_IDS: [u64; 14] = [1, 2, 10, 11, 12, 13, 14, 16, 15, 3, 4, 5, 6, 7] // In menu order.
 
 priv fn key_code(id: u64) -> u32 {
-    match id { 1 => 27, 2 => 24, 3 => 18, 4 => 19, 5 => 20, 6 => 21, 7 => 23, 8 => 107, 9 => 113, _ => 255 }
+    match id { 1 => 27, 2 => 24, 3 => 18, 4 => 19, 5 => 20, 6 => 21, 7 => 23, 8 => 107, 9 => 113, 10 => 33, 11 => 30, 12 => 43, 13 => 47, 14 => 44, 15 => 46, 16 => 11, _ => 255 }
 }
 
 priv fn modifiers(choice: u64) -> u32 {
@@ -15,7 +23,7 @@ priv fn modifiers(choice: u64) -> u32 {
 }
 
 priv fn key_choice(id: u64) -> u64 needs { UI, DisplayAPI } {
-    match setting("shortcut.v1.$id") { "1" => 1, "2" => 2, _ => 0 }
+    match setting("shortcut.v1.$id") { "1" => 1, "2" => 2, "3" => OWN_CHORD, _ => 0 }
 }
 
 // Store opaque Carbon references as numbers in the main thread dictionary.
@@ -31,25 +39,28 @@ priv fn remember_key(id: u64, ref: u64) needs { UI, DisplayAPI } {
     DisplayAPI.set(quartz_local(), UI.number(DisplayAPI.number_class(), ref), key)
 }
 
-@derive(Copy)
-priv struct KeyState { id: u64, choice: u64 = 0, conflict: bool = false }
+priv struct KeyState { id: u64, choice: u64 = 0, conflict: bool = false, own: str = "" }
 
 priv fn key_states() -> Vec<KeyState> needs { UI, DisplayAPI } {
     let live = quartz_get(quartz_local(), c"BDStatus").raw != 0
     let states: Vec<KeyState> = []
-    for id in 1..=KEY_COUNT {
+    for id in KEY_IDS {
         let choice = key_choice(id)
-        states.push(KeyState { id, choice, conflict: live && choice != 0 && key_ref(id) == 0 })
+        let own = if choice == OWN_CHORD && read_chord(setting(chord_key(id))) is .Some(c) { c.name.clone() } else { "" }
+        states.push(KeyState { id, choice, conflict: live && choice != 0 && key_ref(id) == 0, own: move own })
     }
     move states
 }
 
 priv fn shortcut_name(id: u64) -> str {
-    match id { 1 => "Brightness Down", 2 => "Brightness Up", _ => "Favourite ${id - 2}" }
+    match id { 1 => "Brightness Down", 2 => "Brightness Up", LARGER_KEY => "Larger Text", SPACE_KEY => "More Space",
+               QUIETER_KEY => "Volume Down", LOUDER_KEY => "Volume Up", MUTE_KEY => "Mute", MENU_KEY => "Open This Menu", BLACK_KEY => "Black Out Display",
+               _ => "Favourite ${id - 2}" }
 }
 
 priv fn chord(id: u64, choice: u64) -> str {
-    let key = match id { 1 => "−", 2 => "=", _ => "${id - 2}" }
+    let key = match id { 1 => "−", 2 => "=", LARGER_KEY => "[", SPACE_KEY => "]",
+                         QUIETER_KEY => ",", LOUDER_KEY => ".", MUTE_KEY => "/", MENU_KEY => "M", BLACK_KEY => "B", _ => "${id - 2}" }
     match choice { 1 => "⌃⌥⌘$key", 2 => "⌃⇧⌘$key", _ => "Off" }
 }
 
@@ -57,45 +68,60 @@ priv fn chord(id: u64, choice: u64) -> str {
 // or offer them, even if an earlier version saved one.
 priv fn screenshot_chord(id: u64, choice: u64) -> bool { choice == 2 && (id == 5 || id == 6) }
 
-priv fn shortcut_rows(mut rows: Vec<Row>, keys: [KeyState], media: u64, rival: str) {
-    rows.push(Row { depth: 0, title: "Keyboard Shortcuts", kind: "group" })
-    rows.push(Row { depth: 1, title: "Applies to the display under the pointer",
-                    detail: "Keys follow US keyboard positions." })
+priv fn aim_name(aim: u64) -> str { match aim { 1 => "With the Active Window", 2 => "Main Display", _ => "Under the Pointer" } }
+
+priv fn shortcut_rows(mut rows: Vec<Row>, keys: [KeyState], media: u64, rival: str, step: u64, aim: u64) {
+    add_row(mut rows, 0, "Keyboard Shortcuts", "group", 0, false)
     media_rows(mut rows, media, rival)
-    rows.push(Row { depth: 1, title: "All Shortcuts", kind: "group" })
+    rows.push(Row { depth: 1, title: "Display to Control", kind: "group", detail: aim_name(aim) })
+    for i in 0u64..3 { add_choice(mut rows, 2, aim_name(i), Button { op: RULE, value: AIM * 100 + i }, i == aim) }
+    add_row(mut rows, 1, "Brightness Step", "group", 0, false)
+    for size in [1u64, 2, 5, 10] {
+        add_choice(mut rows, 2, "$size%", Button { op: RULE, value: STEP * 100 + size }, size == step)
+    }
+    add_row(mut rows, 1, "All Shortcuts", "group", 0, false)
     rows.push(button_row(2, "Use ⌃⌥⌘ for All", Button { op: SHORTCUT, value: 1 }))
     let shift = button_row(2, "Use ⌃⇧⌘ for All", Button { op: SHORTCUT, value: 2 })
     shift.detail = "Skips Favourites 3 and 4. macOS uses those keys for screenshots."
     rows.push(move shift)
     rows.push(button_row(2, "Turn All Off", Button { op: SHORTCUT }))
     rows.push(separator_row(1))
+    add_note(mut rows, 1, "Keys follow US keyboard positions", "")
     for k in keys {
-        let now = chord(k.id, k.choice)
+        let now = if k.choice == OWN_CHORD { k.own.clone() } else { chord(k.id, k.choice) }
         let reserved = screenshot_chord(k.id, k.choice)
         if reserved { now.push(" · Off, macOS uses it for screenshots") }
         else if k.conflict { now.push(" · Unavailable, another app may use it") }
         rows.push(Row { depth: 1, title: shortcut_name(k.id), kind: "group", detail: move now })
         for option in 0..3 {
             if screenshot_chord(k.id, option) {
-                rows.push(Row { depth: 2, title: chord(k.id, option), detail: "Reserved for macOS screenshots." })
+                add_note(mut rows, 2, chord(k.id, option), "Reserved for macOS screenshots.")
                 continue
             }
-            let item = button_row(2, chord(k.id, option), Button { op: SHORTCUT, value: k.id * 3 + option })
-            item.selected = if reserved { option == 0 } else { option == k.choice && !k.conflict }
-            rows.push(move item)
+            add_choice(mut rows, 2, chord(k.id, option), Button { op: SHORTCUT, value: k.id * 3 + option }, if reserved { option == 0 } else { option == k.choice && !k.conflict })
         }
+        add_choice(mut rows, 2, if k.choice == OWN_CHORD { "${k.own} · Change…" } else { "Record Other Keys…" }, Button { op: RECORD, value: k.id }, k.choice == OWN_CHORD && !k.conflict)
     }
 }
 
+priv fn is_chord(id: u64) -> bool {
+    for known in KEY_IDS { if known == id { return true } }
+    false
+}
+
 priv fn registrable(id: u64, choice: u64) -> bool {
-    modifiers(choice) != 0 && id >= 1 && id <= KEY_COUNT && !screenshot_chord(id, choice)
+    modifiers(choice) != 0 && is_chord(id) && !screenshot_chord(id, choice)
 }
 
 priv fn acquire_key(id: u64, choice: u64) -> u64 needs { UI, DisplayAPI } {
-    if registrable(id, choice) { reserve_key(id, modifiers(choice)) } else { 0 }
+    if choice == OWN_CHORD {
+        let .Some(c) = read_chord(setting(chord_key(id))) else { return 0 }
+        return if is_chord(id) { reserve_key(id, c.code, c.held) } else { 0 }
+    }
+    if registrable(id, choice) { reserve_key(id, key_code(id), modifiers(choice)) } else { 0 }
 }
 
-priv fn reserve_key(id: u64, held: u32) -> u64 needs { UI, DisplayAPI } {
+priv fn reserve_key(id: u64, code: u32, held: u32) -> u64 needs { UI, DisplayAPI } {
     let target = UI.event_target()
     if key_ref(0) == 0 {
         let handler = 0u64
@@ -106,19 +132,19 @@ priv fn reserve_key(id: u64, held: u32) -> u64 needs { UI, DisplayAPI } {
     let key = KeyEvent { signature: KEY_SIGNATURE, id: id.to_u32() }
     let ref = 0u64
     // kEventHotKeyExclusive: do not deliver one press to two applications.
-    if UI.register_key(key_code(id), held, move key, target, 1, mut ref) != 0 { return 0 }
+    if UI.register_key(code, held, move key, target, 1, mut ref) != 0 { return 0 }
     ref
 }
 
 priv fn start_shortcuts() needs { UI, DisplayAPI } {
-    for id in 1..=KEY_COUNT {
+    for id in KEY_IDS {
         let choice = key_choice(id)
         if choice != 0 { remember_key(id, acquire_key(id, choice)) }
     }
 }
 
 priv fn stop_shortcuts() needs { UI, DisplayAPI } {
-    for id in 1..=KEY_COUNT {
+    for id in KEY_IDS {
         let ref = key_ref(id)
         if ref != 0 { let _ = UI.unregister_key(ref); remember_key(id, 0) }
     }
@@ -142,7 +168,7 @@ priv layer MacKeys: ShortcutIO needs { UI, DisplayAPI } {
 
 // A failed reservation leaves the old shortcut and preference intact.
 priv fn replace_key(id: u64, choice: u64, previous: u64, old: u64) -> Option<u64> needs { ShortcutIO } {
-    if id == 0 || id > KEY_COUNT || choice > 2 || screenshot_chord(id, choice) { return .None }
+    if !is_chord(id) || choice > OWN_CHORD || screenshot_chord(id, choice) { return .None }
     if previous == choice && (old != 0 || choice == 0) { return .Some(old) }
     let next = if choice == 0 { 0 } else { ShortcutIO.reserve(id, choice) }
     if choice != 0 && next == 0 { return .None }
@@ -156,7 +182,7 @@ priv fn replace_key(id: u64, choice: u64, previous: u64, old: u64) -> Option<u64
 
 // Zero selects every action that can take the chord.
 priv fn chosen_keys(id: u64, choice: u64) -> Vec<u64> {
-    [key for key in 1..=KEY_COUNT if key == id || (id == 0 && !screenshot_chord(key, choice))]
+    [key for key in KEY_IDS if key == id || (id == 0 && !screenshot_chord(key, choice))]
 }
 
 // Each action succeeds or keeps its old chord alone.
@@ -191,14 +217,54 @@ priv fn pointer_display() -> u64 needs { UI, DisplayAPI } {
     0
 }
 
-priv fn step_light(level: Brightness, up: bool) -> u64 {
-    if up { return std.num.min(100u64, level.percent + 5) }
-    if level.percent <= level.minimum + 5 { return level.minimum }
-    level.percent - 5
+// The display with the middle of the active app's front window. macOS gives a
+// window's place to any app, but not its name.
+priv fn window_display() -> u64 needs { UI, DisplayAPI } {
+    let .Some(front) = UI.front_app(UI.workspace(UI.workspace_class())) else { return 0 }
+    let raw = DisplayAPI.windows(17, 0) // On screen, without the desktop itself.
+    if raw == 0 { return 0 }
+    let list = QuartzRef { raw }
+    defer UI.release(list)
+    for i in 0..DisplayAPI.count(list) {
+        let w = DisplayAPI.at(list, i)
+        if UI.value(quartz_get(w, c"kCGWindowOwnerPID")) != UI.process(front).to_i64() || UI.value(quartz_get(w, c"kCGWindowLayer")) != 0 { continue }
+        let box = quartz_get(w, c"kCGWindowBounds")
+        let x = (UI.value(quartz_get(box, c"X")) + UI.value(quartz_get(box, c"Width")) / 2).to_f64()
+        let y = (UI.value(quartz_get(box, c"Y")) + UI.value(quartz_get(box, c"Height")) / 2).to_f64()
+        for d in online_displays() {
+            let area = DisplayAPI.bounds(d)
+            if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height { return d.to_u64() }
+        }
+    }
+    0
+}
+
+// The display the keys act on.
+priv fn aimed_display() -> u64 needs { UI, DisplayAPI } {
+    let chosen = match setting(rule_key(AIM)) {
+        "1" => window_display(),
+        "2" => DisplayAPI.first().to_u64(),
+        _ => 0,
+    }
+    if chosen == 0 { pointer_display() } else { chosen }
+}
+
+priv fn step_light(level: Brightness, up: bool, step: u64) -> u64 {
+    if up { return std.num.min(100u64, level.percent + step) }
+    if level.percent <= level.minimum + step { return level.minimum }
+    level.percent - step
+}
+
+// Past the end of the display's own range the colour table takes over. This is
+// the part of it that moves next, or 0.
+priv fn beyond(method: u64, percent: u64, up: bool, shade: u64, boost: u64, spare: bool) -> u64 {
+    if method == 2 && (if up { shade < 100 } else { percent == 0 }) { return SHADE }
+    if spare && percent == 100 && (up || boost > 0) { BOOST } else { 0 }
 }
 
 // The caller holds a fresh scan that contains this display.
-priv fn move_light(display: u64, up: bool, steps: u64) needs { UI, DisplayAPI, LightIO } {
+priv fn move_light(display: u64, up: bool, steps: u64) needs { UI, DisplayAPI, LightAPI, LightIO } {
+    if up && look_of(display.to_u32()) == BLACK { edit_picture(Button { op: BLACKOUT, display }); return }
     for i in 0..platform_count() {
         let p = platform_panel(i)
         if p.id != display { continue }
@@ -206,23 +272,54 @@ priv fn move_light(display: u64, up: bool, steps: u64) needs { UI, DisplayAPI, L
             let _ = flash(display, PROBLEM, "Brightness", "No control is available for this display.")
             return
         }
-        let next = level.clone()
-        for _ in 0..steps { next.percent = step_light(next, up) }
-        let actual = adjust(display, level, next.percent, false)
-        let _ = if actual >= 0 { toast(display, actual.to_u64(), light_method(level)) }
+        let method = light_method(level)
+        let uuid = platform_identity(display)
+        let v = picture_values(setting(picture_key(uuid)))
+        let part = if uuid.is_empty() { 0 } else { beyond(method, level.percent, up, v[0], v[BOOST - SHADE], can_boost(display.to_u32())) }
+        let next = if part == 0 { level.clone() } else { picture_level(uuid, part) }
+        next.percent = step_light(next, up, steps * light_step() * if part == BOOST { 4 } else { 1 })
+        let actual = if part == 0 { adjust(display, level, next.percent, false) } else { set_picture(display, uuid, part, next.percent) }
+        if actual >= 0 && part == 0 && method < 3 { bring_along(display, actual.to_u64()) }
+        let _ = if actual >= 0 { toast(display, if part == BOOST { full_level(display, method, 100).to_u64() } else { actual.to_u64() }, if part == SHADE { SHADE } else { method }) }
                 else { flash(display, PROBLEM, "Brightness", "The display did not accept the change.") }
         return
     }
 }
 
+// Most monitors use code 8D for mute: 1 is silent, 2 is not.
+priv fn change_volume(display: u64, id: u64) needs { UI, DisplayAPI, LightIO } {
+    let .Some(panel) = find_panel(display) else { return }
+    if id == MUTE_KEY {
+        let muted = read_vcp(display, 0x8d)
+        let next = if muted is .Some(now) && now.value == 1 { 2u64 } else { 1u64 }
+        let done = false
+        if monitor_ready(panel) && muted.is_some() { done = match set_code(display, 0x8d, next) { .Done => true, _ => false } }
+        let _ = if done { flash(display, if next == 1 { "speaker.slash" } else { "speaker.wave.2" }, if next == 1 { "Muted" } else { "Sound On" }, "") }
+                else { flash(display, PROBLEM, "Mute", "This display has no mute control.") }
+        return
+    }
+    let actual = -1
+    if read_method(panel, 5) is .Some(level) { actual = adjust(display, level, step_light(level, id == LOUDER_KEY, 5), false) }
+    let _ = if actual >= 0 { toast(display, actual.to_u64(), 5) } else { flash(display, PROBLEM, "Volume", "This display has no volume control.") }
+}
+
 // A shortcut can fire over a full-screen app. Use a passing notice unless a
 // preview needs an answer or could not be undone.
-priv fn use_shortcut(id: u64) needs { UI, DisplayAPI, LightIO, Driver, Slots } {
+priv fn use_shortcut(id: u64) needs { UI, DisplayAPI, LightAPI, LightIO, Driver, Slots } {
     if platform_scan() <= 0 { return }
-    let display = pointer_display()
+    let display = aimed_display()
     if display == 0 { return }
     if !platform_valid(display) {
         let _ = flash(display, PROBLEM, shortcut_name(id), "Unavailable while this display is mirrored or inactive.")
+        return
+    }
+    if id == LARGER_KEY || id == SPACE_KEY {
+        step_size(display, if id == LARGER_KEY { LARGER } else { SMALLER })
+        return
+    }
+    if id >= QUIETER_KEY && id <= MUTE_KEY { change_volume(display, id); return }
+    if id == BLACK_KEY {
+        edit_picture(Button { op: BLACKOUT, display, value: if look_of(display.to_u32()) == BLACK { 0 } else { 1 } })
         return
     }
     if id > 2 {
@@ -246,10 +343,12 @@ pub fn handle_hotkey(_next: u64, event: u64, _info: u64) -> i32 {
             let key = KeyEvent { signature: 0, id: 0 }
             // Direct object '----' with type 'hkid'.
             if UI.key_data(event, 0x2d2d2d2d, 0x686b6964, 0, 8, 0, mut key) != 0 ||
-               key.signature != KEY_SIGNATURE || key.id == 0 || key.id.to_u64() > BRIGHTER_KEY { return -9874 }
+               key.signature != KEY_SIGNATURE || key.id == 0 || key.id.to_u64() > BLACK_KEY { return -9874 }
             if busy() || quartz_get(quartz_local(), c"BDTracking").raw != 0 ||
                key_ref(key.id.to_u64()) == 0 { return 0 }
-            if key.id.to_u64() > KEY_COUNT { press_key(key.id.to_u64()); return 0 }
+            let id = key.id.to_u64()
+            if id == DIMMER_KEY || id == BRIGHTER_KEY { press_key(id); return 0 }
+            if id == MENU_KEY { UI.later(controller(), UI.sel(c"openApp:"), .None, 0.0); return 0 }
             start_action()
             defer finish_action()
             use_shortcut(key.id.to_u64())

@@ -1,0 +1,47 @@
+namespace bloodier
+
+// bloodierdisplay://brightness/1/50 does what "bloodier brightness 1 50" does.
+// Any web page can open a link, so this stays off until someone turns it on.
+priv const GET_URL: u32 = 0x4755524c // "GURL"
+
+// Commands that ask for a password, or only print, make no sense in a link.
+priv fn link_words(link: str) -> Vec<str> {
+    let none: Vec<str> = []
+    if !link.starts_with("bloodierdisplay://") || link.len() > 200 { return move none }
+    let words: Vec<str> = []
+    let path = link[18..].clone()
+    for word in pieces(path, "/") { if !word.is_empty() { words.push(joined(pieces(word, "%20"), " ")) } }
+    if words.is_empty() { return move none }
+    let allowed = match words[0] {
+        "brightness" | "dim" | "contrast" | "volume" | "warmth" | "boost" | "blackout" | "invert" | "colours" | "favourite" | "rotate" | "preset" |
+        "profile" | "signal" | "hdr" | "disconnect" | "reconnect" | "input" | "pip" | "appearance" | "mirror" | "unmirror" | "main" => true,
+        "size" => words.len() == 3 && words[2] != "add" && words[2] != "remove",
+        _ => false,
+    }
+    if !allowed || parse(with_ids(words)) is .Invalid { return move none }
+    move words
+}
+
+priv fn listen_links(on: bool) needs { UI, DisplayAPI, RuleAPI } {
+    let events = RuleAPI.events(QuartzRef { raw: UI.find(c"NSAppleEventManager") })
+    if on { RuleAPI.listen(events, controller(), UI.sel(c"openLink:reply:"), GET_URL, GET_URL) }
+    else { RuleAPI.ignore(events, GET_URL, GET_URL) }
+}
+
+// The command line already checks, confirms and reports each of these.
+@c_fn("bloodier_link")
+pub fn open_link(_owner: u64, _cmd: u64, event: u64, _reply: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, RuleAPI } {
+            if !rule_on(LINKS) { return }
+            let .Some(part) = RuleAPI.part(QuartzRef { raw: event }, 0x2d2d2d2d) else { return }
+            let .Some(link) = RuleAPI.text(part) else { return }
+            let words = link_words(quartz_text(link))
+            let .Some(program) = RuleAPI.program(RuleAPI.bundle(QuartzRef { raw: UI.find(c"NSBundle") })) else { return }
+            if words.is_empty() { return }
+            let list = DisplayAPI.array(DisplayAPI.array_class())
+            for word in words { DisplayAPI.append(list, ns(word)) }
+            let _ = RuleAPI.start(QuartzRef { raw: UI.find(c"NSTask") }, program, list)
+        }
+    }
+}

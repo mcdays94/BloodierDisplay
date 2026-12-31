@@ -81,7 +81,7 @@ priv fn saved_modes(s: Screen, uuid: str) -> Vec<SavedMode> needs { DisplayAPI, 
 
 // Describe a saved timing even while its display does not offer it.
 priv fn saved_summary(key: str) -> str {
-    let fields = key.split(":")
+    let fields = pieces(key, ":")
     if fields.len() != 5 { return "Unreadable timing" }
     let n: Vec<u64> = []
     for field in fields {
@@ -108,10 +108,9 @@ priv fn menu_slot(modes: Vec<Mode>, slot: u64, key: str) -> SavedMode {
 // both take effect at once and overwrite a slot.
 priv fn add_favourites(mut rows: Vec<Row>, d: Display, slots: Option<Vec<SavedMode>>, can_save: bool) {
     let display = d.id
-    rows.push(Row { depth: 0, title: "Favourites", kind: "group", display })
+    add_row(mut rows, 0, "Favourites", "group", display, false)
     let .Some(saved) = slots else {
-        rows.push(Row { depth: 1, title: "Favourites unavailable",
-                        detail: "macOS reports no unique identity for this display." })
+        add_note(mut rows, 1, "Favourites unavailable", "macOS reports no unique identity for this display.")
         return
     }
     let used = false
@@ -119,28 +118,24 @@ priv fn add_favourites(mut rows: Vec<Row>, d: Display, slots: Option<Vec<SavedMo
         if !slot.occupied { continue }
         used = true
         if slot.mode is .Some(m) {
-            let item = button_row(1, "${slot.slot} · ${slot.title}", Button { op: USE, display, value: slot.slot })
-            item.selected = m == d.current
-            rows.push(move item)
+            add_choice(mut rows, 1, "${slot.slot} · ${slot.title}", Button { op: USE, display, value: slot.slot }, m == d.current)
         } else {
             rows.push(Row { depth: 1, title: "${slot.slot} · ${slot.title}", display,
                             detail: "This display does not offer it now." })
         }
     }
-    if !used { rows.push(Row { depth: 1, title: "No favourites saved" }) }
+    if !used { add_note(mut rows, 1, "No favourites saved", "") }
     rows.push(separator_row(1))
     if can_save {
-        rows.push(Row { depth: 1, title: "Save Current Mode", kind: "group", display })
+        add_row(mut rows, 1, "Save Current Mode", "group", display, false)
         for slot in saved {
             let title = if slot.occupied { "Slot ${slot.slot} · Replace ${slot.title}" }
                         else { "Slot ${slot.slot} · Empty" }
-            let item = button_row(2, move title, Button { op: SAVE, display, value: slot.slot })
-            item.selected = slot.mode == .Some(d.current)
-            rows.push(move item)
+            add_choice(mut rows, 2, move title, Button { op: SAVE, display, value: slot.slot }, slot.mode == .Some(d.current))
         }
-    } else { rows.push(Row { depth: 1, title: "Current timing cannot be saved" }) }
+    } else { add_note(mut rows, 1, "Current timing cannot be saved", "") }
     if !used { return }
-    rows.push(Row { depth: 1, title: "Clear Slot", kind: "group", display })
+    add_row(mut rows, 1, "Clear Slot", "group", display, false)
     for slot in saved {
         if !slot.occupied { continue }
         rows.push(button_row(2, "Slot ${slot.slot} · ${slot.title}", Button { op: CLEAR, display, value: slot.slot }))
@@ -178,7 +173,7 @@ priv fn edit_slot(s: Screen, uuid: str, action: Button, dry: bool) -> Outcome ne
         let .Some(m) = resolve_saved(s.modes, Slots.load(key)) else {
             return refused("Slot $slot is empty, or its mode is no longer available.")
         }
-        return switch_mode(s, m.id, dry)
+        return switch_mode(s, m.id, dry, false)
     }
     let save = action.op == SAVE
     if !save && action.op != CLEAR { return refused("Unknown favourite action.") }

@@ -30,6 +30,8 @@ body:
       label: What works?
       description: Leave a box empty if it failed or you didn't try it. Say which below.
       options:
+        - label: Size slider
+        - label: Adding and removing sizes
         - label: Brightness slider
         - label: Brightness keys
         - label: Contrast

@@ -12,6 +12,10 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
+    <key>CFBundleURLTypes</key><array><dict>
+        <key>CFBundleURLName</key><string>io.github.mcdays94.bloodierdisplay</string>
+        <key>CFBundleURLSchemes</key><array><string>bloodierdisplay</string></array>
+    </dict></array>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

@@ -1,0 +1,528 @@
+namespace bloodier
+
+// Shows a window or a display in a floating window, or fills another display
+// with it. Apple's picker hands over only what was chosen, so this needs no
+// screen recording permission. ScreenCaptureKit loads on first use.
+priv const CAPTURE: u64 = 51
+priv const PICK: u64 = 1
+priv const END: u64 = 2
+priv const FLIP: u64 = 3
+priv const QUARTER: u64 = 4
+priv const POINTER: u64 = 5
+priv const FLOAT: u64 = 6
+priv const CROP: u64 = 7
+priv const WHOLE: u64 = 8
+priv const PACE: u64 = 10 // Plus the place in the list below.
+priv const PACES: [u64; 4] = [60, 30, 15, 5]
+priv const FILL: u64 = 16 // Plus the display's ID, to cover that display.
+
+priv extern service CaptureAPI {
+    @objc("sharedPicker") fn picker(cls: QuartzRef) -> QuartzRef
+    @objc("setActive:") fn activate(picker: QuartzRef, on: bool)
+    @objc("addObserver:") fn watch(picker: QuartzRef, observer: QuartzRef)
+    @objc("removeObserver:") fn ignore(picker: QuartzRef, observer: QuartzRef)
+    @objc("present") fn present(picker: QuartzRef)
+    @objc("contentRect") fn area(filter: QuartzRef) -> QuartzRect
+    @objc("pointPixelScale") fn density(filter: QuartzRef) -> f32
+    @objc("setWidth:") fn width(config: QuartzRef, pixels: u64)
+    @objc("setHeight:") fn height(config: QuartzRef, pixels: u64)
+    @objc("setShowsCursor:") fn pointer(config: QuartzRef, on: bool)
+    @objc("initWithFilter:configuration:delegate:") fn stream(obj: QuartzRef, filter: QuartzRef, config: QuartzRef, owner: QuartzRef) -> Option<QuartzRef>
+    @objc("addStreamOutput:type:sampleHandlerQueue:error:") fn output(stream: QuartzRef, owner: QuartzRef, kind: i64, queue: u64, problem: u64) -> bool
+    @objc("startCaptureWithCompletionHandler:") fn start(stream: QuartzRef, done: u64)
+    @objc("stopCaptureWithCompletionHandler:") fn stop(stream: QuartzRef, done: u64)
+    @objc("updateConfiguration:completionHandler:") fn update(stream: QuartzRef, config: QuartzRef, done: u64)
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u64>
+    @indirect fn part(fp: u64, of: u64) -> u64
+    @c_symbol("bloodier_picked") fn picked_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+    @c_symbol("bloodier_chosen") fn chosen_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_rested") fn rested_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_unpicked") fn unpicked_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64)>
+    @c_symbol("bloodier_frame") fn frame_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64)>
+    @c_symbol("bloodier_failed") fn failed_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_stopped") fn stopped_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64)>
+    @c_symbol("bloodier_ended") fn ended_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_checked") fn checked_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_closing") fn closing_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bloodier_resized") fn resized_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+
+    @objc("addSublayer:") fn nest(layer: QuartzRef, child: QuartzRef)
+    @objc("setContents:") fn show(layer: QuartzRef, surface: u64)
+    @objc("contentsRect") fn part_of(layer: QuartzRef) -> QuartzRect
+    @objc("setContentsRect:") fn keep_part(layer: QuartzRef, move part: QuartzRect)
+    @objc("removeFromSuperlayer") fn peel(layer: QuartzRef)
+    @objc("setMovable:") fn movable(window: QuartzRef, on: bool)
+    @objc("crosshairCursor") fn cross(cls: QuartzRef) -> QuartzRef
+    @objc("setMinimumFrameInterval:") fn pace(config: QuartzRef, @ptr time: [i64])
+    @objc("setActions:") fn motion(layer: QuartzRef, actions: QuartzRef)
+    @objc("setBounds:") fn size(layer: QuartzRef, move box: QuartzRect)
+    @objc("setPosition:") fn centre(layer: QuartzRef, move at: Point)
+    @objc("setValue:forKeyPath:") fn put(layer: QuartzRef, value: QuartzRef, path: QuartzRef)
+    @objc("numberWithDouble:") fn number(cls: QuartzRef, value: f64) -> QuartzRef
+    @objc("setFrame:display:") fn place(window: QuartzRef, move box: QuartzRect, draw: bool)
+    @objc("setStyleMask:") fn style(window: QuartzRef, mask: u64)
+    @objc("close") fn close(window: QuartzRef)
+}
+
+priv fn live_view() -> QuartzRef needs { DisplayAPI } { quartz_get(quartz_local(), c"BDLive") }
+
+priv fn view_number(view: QuartzRef, key: std.ffi.CStr) -> u64 needs { UI, DisplayAPI } {
+    let value = quartz_get(view, key)
+    if value.raw == 0 { 0 } else { UI.uint(value) }
+}
+
+priv fn keep_number(view: QuartzRef, key: std.ffi.CStr, value: u64) needs { UI, DisplayAPI } {
+    DisplayAPI.set(view, UI.number(DisplayAPI.number_class(), value), quartz_key(key))
+}
+
+priv fn capture_ready() -> bool needs { UI, LightAPI } {
+    if UI.find(c"SCContentSharingPicker") == 0 {
+        let _ = LightAPI.open(c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", 1)
+    }
+    UI.find(c"SCContentSharingPicker") != 0
+}
+
+priv fn capture_owner() -> QuartzRef needs { UI, DisplayAPI, CaptureAPI } {
+    let kept = quartz_get(quartz_local(), c"BDCapture")
+    if kept.raw != 0 { return kept }
+    let name = c"BloodierCapture"
+    let cls = UI.find(name)
+    if cls == 0 {
+        cls = UI.subclass(UI.object_class(), name, 0)
+        if cls == 0 { return QuartzRef {} }
+        let _ = UI.method(cls, UI.sel(c"contentSharingPicker:didUpdateWithFilter:forStream:"), CaptureAPI.picked_fn().raw(), c"v@:@@@")
+        let _ = UI.method(cls, UI.sel(c"contentSharingPicker:didCancelForStream:"), CaptureAPI.unpicked_fn().raw(), c"v@:@@")
+        let _ = UI.method(cls, UI.sel(c"contentSharingPickerStartDidFailWithError:"), CaptureAPI.failed_fn().raw(), c"v@:@")
+        let _ = UI.method(cls, UI.sel(c"stream:didOutputSampleBuffer:ofType:"), CaptureAPI.frame_fn().raw(), c"v@:@^vq")
+        let _ = UI.method(cls, UI.sel(c"stream:didStopWithError:"), CaptureAPI.stopped_fn().raw(), c"v@:@@")
+        let _ = UI.method(cls, UI.sel(c"bdChosen:"), CaptureAPI.chosen_fn().raw(), c"v@:@")
+        let _ = UI.method(cls, UI.sel(c"bdEnded:"), CaptureAPI.ended_fn().raw(), c"v@:@")
+        let _ = UI.method(cls, UI.sel(c"bdRested:"), CaptureAPI.rested_fn().raw(), c"v@:@")
+        let _ = UI.method(cls, UI.sel(c"bdChecked:"), CaptureAPI.checked_fn().raw(), c"v@:@")
+        let _ = UI.method(cls, UI.sel(c"windowWillClose:"), CaptureAPI.closing_fn().raw(), c"v@:@")
+        let _ = UI.method(cls, UI.sel(c"windowDidResize:"), CaptureAPI.resized_fn().raw(), c"v@:@")
+        UI.register(cls)
+    }
+    let owner = UI.auto(UI.create(QuartzRef { raw: cls }))
+    DisplayAPI.set(quartz_local(), owner, quartz_key(c"BDCapture"))
+    owner
+}
+
+priv fn pick_source() needs { UI, DisplayAPI, LightAPI, CaptureAPI } {
+    if !capture_ready() { warn("Picture in picture needs macOS 14 or later."); return }
+    let owner = capture_owner()
+    let picker = CaptureAPI.picker(QuartzRef { raw: UI.find(c"SCContentSharingPicker") })
+    CaptureAPI.ignore(picker, owner)
+    CaptureAPI.watch(picker, owner)
+    CaptureAPI.activate(picker, true)
+    CaptureAPI.present(picker)
+}
+
+priv fn rest_picker() needs { UI, DisplayAPI, CaptureAPI } {
+    let cls = UI.find(c"SCContentSharingPicker")
+    if cls != 0 { CaptureAPI.activate(CaptureAPI.picker(QuartzRef { raw: cls }), false) }
+}
+
+priv fn stop_view() needs { UI, DisplayAPI, CaptureAPI } {
+    let view = live_view()
+    if view.raw == 0 { return }
+    let window = quartz_get(view, c"window")
+    CaptureAPI.stop(quartz_get(view, c"stream"), 0)
+    UI.delegate(window, .None)
+    CaptureAPI.close(window)
+    // The record holds the only claim on both, so it goes last.
+    DisplayAPI.remove(quartz_local(), quartz_key(c"BDLive"))
+    rest_picker()
+}
+
+// The picture keeps its shape inside whatever space the window gives it.
+priv fn fitted(space: Point, source: Point, quarters: u64) -> Point {
+    let lying = quarters % 2 == 0
+    let wide = if lying { source.x } else { source.y }
+    let tall = if lying { source.y } else { source.x }
+    if wide <= 0.0 || tall <= 0.0 { return space }
+    let scale = std.num.min(space.x / wide, space.y / tall)
+    Point { x: source.x * scale, y: source.y * scale }
+}
+
+priv fn lay_out() needs { UI, DisplayAPI, CaptureAPI } {
+    let view = live_view()
+    if view.raw == 0 { return }
+    let box = UI.bounds(UI.content(quartz_get(view, c"window")))
+    let quarters = view_number(view, c"quarters")
+    let source = Point { x: view_number(view, c"width").to_f64(), y: view_number(view, c"height").to_f64() }
+    let size = fitted(Point { x: box.width, y: box.height }, source, quarters)
+    let middle = Point { x: box.width / 2.0, y: box.height / 2.0 }
+    let frame = quartz_get(view, c"frame")
+    let image = quartz_get(view, c"image")
+    CaptureAPI.size(frame, rect(0.0, 0.0, box.width, box.height))
+    CaptureAPI.centre(frame, middle)
+    CaptureAPI.size(image, rect(0.0, 0.0, size.x, size.y))
+    CaptureAPI.centre(image, middle)
+    let cls = DisplayAPI.number_class()
+    CaptureAPI.put(frame, CaptureAPI.number(cls, if view_number(view, c"flipped") == 1 { -1.0 } else { 1.0 }), quartz_key(c"transform.scale.x"))
+    CaptureAPI.put(image, CaptureAPI.number(cls, quarters.to_f64() * -1.5707963267948966), quartz_key(c"transform.rotation.z"))
+}
+
+// Layers fade each change by default. A live picture must not.
+priv fn still_layer() -> QuartzRef needs { UI, DisplayAPI, CaptureAPI, PanelAPI } {
+    let layer = UI.layer_ref(QuartzRef { raw: UI.find(c"CALayer") }) // AppKit always loads it.
+    let none = PanelAPI.null(PanelAPI.null_class())
+    let actions = DisplayAPI.dict(DisplayAPI.dict_class())
+    for name in ["contents", "bounds", "position", "transform"] { DisplayAPI.set(actions, none, ns(name)) }
+    CaptureAPI.motion(layer, actions)
+    layer
+}
+
+// The bottom right corner of a display, in the picture's own shape.
+priv fn corner(display: u64, shape: Point) -> QuartzRect needs { UI, DisplayAPI } {
+    let area = if find_screen(display) is .Some(screen) { UI.visible(screen) } else { rect(0.0, 0.0, 1280.0, 800.0) }
+    let size = fitted(Point { x: area.width * 0.4, y: area.height * 0.4 }, shape, 0)
+    rect(area.x + area.width - size.x - 24.0, area.y + 24.0, size.x, size.y)
+}
+
+priv fn view_window(source: Point) -> Option<QuartzRef> needs { UI, DisplayAPI, CaptureAPI } {
+    let box = corner(pointer_display(), source)
+    // Titled, closable and resizable, with the picture under the title bar.
+    let .Some(window) = UI.panel(UI.alloc(UI.window_class()), box, 32779, 2, false) else { return .None }
+    CaptureAPI.place(window, move box, false) // macOS shifts a new titled window.
+    UI.release_on_close(window, false)
+    UI.title(window, ns("Picture in Picture"))
+    UI.title_shown(window, 1)
+    UI.clear_bar(window, true)
+    UI.drag_anywhere(window, true)
+    UI.level(window, 3)
+    UI.behavior(window, 257) // Every Space, and over full-screen apps.
+    UI.background(window, UI.black(UI.color_class()))
+    .Some(UI.auto(window))
+}
+
+priv fn show_source(filter: QuartzRef) needs { UI, DisplayAPI, LightAPI, CaptureAPI, PanelAPI } {
+    stop_view()
+    let owner = capture_owner()
+    let area = CaptureAPI.area(filter)
+    let density = CaptureAPI.density(filter).to_f64()
+    if area.width < 1.0 || area.height < 1.0 { return }
+    let config = UI.auto(UI.create(QuartzRef { raw: UI.find(c"SCStreamConfiguration") }))
+    CaptureAPI.width(config, (area.width * density).round().to_u64())
+    CaptureAPI.height(config, (area.height * density).round().to_u64())
+    let .Some(stream) = CaptureAPI.stream(UI.alloc(QuartzRef { raw: UI.find(c"SCStream") }), filter, config, owner) else { return }
+    let _ = UI.auto(stream)
+    // Starts before the window is built, so the picture is ready with it.
+    // Frames wait for this function to finish.
+    if !CaptureAPI.output(stream, owner, 0, CaptureAPI.main_queue().raw(), 0) { return }
+    CaptureAPI.start(stream, 0)
+    let .Some(window) = view_window(Point { x: area.width, y: area.height }) else { CaptureAPI.stop(stream, 0); return }
+    let page = UI.content(window)
+    UI.wants_layer(page, true)
+    let frame = still_layer()
+    let image = still_layer()
+    CaptureAPI.nest(UI.layer_ref(page), frame)
+    CaptureAPI.nest(frame, image)
+    let view = DisplayAPI.dict(DisplayAPI.dict_class())
+    DisplayAPI.set(view, window, quartz_key(c"window"))
+    DisplayAPI.set(view, stream, quartz_key(c"stream"))
+    DisplayAPI.set(view, config, quartz_key(c"config"))
+    DisplayAPI.set(view, frame, quartz_key(c"frame"))
+    DisplayAPI.set(view, image, quartz_key(c"image"))
+    keep_number(view, c"width", area.width.round().to_u64())
+    keep_number(view, c"height", area.height.round().to_u64())
+    keep_number(view, c"pointer", 1)
+    DisplayAPI.set(quartz_local(), view, quartz_key(c"BDLive"))
+    UI.delegate(window, .Some(owner))
+    lay_out()
+    UI.front(window)
+    UI.later(owner, UI.sel(c"bdChecked:"), .Some(stream), 3.0)
+}
+
+// The picker and the stream answer on threads of their own. Windows and this
+// app's state belong to the main one.
+@c_fn("bloodier_picked")
+pub fn picked_source(owner: u64, _cmd: u64, _picker: u64, filter: u64, _stream: u64) {
+    provide { std.Unsafe } { provide { UI } {
+        if filter != 0 { UI.on_main(QuartzRef { raw: owner }, UI.sel(c"bdChosen:"), .Some(QuartzRef { raw: filter }), false) }
+    } }
+}
+
+@c_fn("bloodier_unpicked")
+pub fn cancelled_source(owner: u64, _cmd: u64, _picker: u64, _stream: u64) {
+    provide { std.Unsafe } { provide { UI } { UI.on_main(QuartzRef { raw: owner }, UI.sel(c"bdRested:"), .None, false) } }
+}
+
+@c_fn("bloodier_chosen")
+pub fn chosen_source(_owner: u64, _cmd: u64, filter: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, CaptureAPI, PanelAPI } { if filter != 0 { show_source(QuartzRef { raw: filter }) } }
+    }
+}
+
+@c_fn("bloodier_rested")
+pub fn rested_source(_owner: u64, _cmd: u64, _nothing: u64) {
+    provide { std.Unsafe } { provide { UI, DisplayAPI, CaptureAPI } { if live_view().raw == 0 { rest_picker() } } }
+}
+
+// Hands the frame's memory straight to the layer, without a copy.
+@c_fn("bloodier_frame")
+pub fn draw_frame(_owner: u64, _cmd: u64, stream: u64, sample: u64, _kind: i64) {
+    provide { std.Unsafe } {
+        provide { DisplayAPI, LightAPI, CaptureAPI } {
+            let view = live_view()
+            if view.raw == 0 || quartz_get(view, c"stream").raw != stream { return }
+            let image = loaded(c"CMSampleBufferGetImageBuffer")
+            let surface = loaded(c"CVPixelBufferGetIOSurface")
+            if image == 0 || surface == 0 { return }
+            let buffer = CaptureAPI.part(image, sample)
+            if buffer == 0 { return } // Nothing changed on screen.
+            CaptureAPI.show(quartz_get(view, c"image"), CaptureAPI.part(surface, buffer))
+            // Claims the frame's memory while it shows. A still window sends one.
+            DisplayAPI.set(view, QuartzRef { raw: buffer }, quartz_key(c"held"))
+        }
+    }
+}
+
+@c_fn("bloodier_stopped")
+pub fn stopped_stream(owner: u64, _cmd: u64, stream: u64, _problem: u64) {
+    provide { std.Unsafe } {
+        provide { UI } { if stream != 0 { UI.on_main(QuartzRef { raw: owner }, UI.sel(c"bdEnded:"), .Some(QuartzRef { raw: stream }), false) } }
+    }
+}
+
+@c_fn("bloodier_failed")
+pub fn failed_picker(owner: u64, _cmd: u64, _problem: u64) {
+    provide { std.Unsafe } { provide { UI } { UI.on_main(QuartzRef { raw: owner }, UI.sel(c"bdRested:"), .None, false) } }
+}
+
+// An earlier stream may report late, so only the one on show counts.
+@c_fn("bloodier_ended")
+pub fn ended_stream(_owner: u64, _cmd: u64, stream: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, CaptureAPI } {
+            let view = live_view()
+            if view.raw != 0 && quartz_get(view, c"stream").raw == stream { stop_view() }
+        }
+    }
+}
+
+// Even a still window sends one frame. None at all means macOS refused, and a
+// black window would not say so. Its capture service can only read apps in
+// /Applications, and sometimes loses the choice for one that runs elsewhere.
+@c_fn("bloodier_checked")
+pub fn checked_stream(_owner: u64, _cmd: u64, stream: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, CaptureAPI } {
+            let view = live_view()
+            if view.raw == 0 || quartz_get(view, c"stream").raw != stream || quartz_get(view, c"held").raw != 0 { return }
+            stop_view()
+            let _ = flash(pointer_display(), PROBLEM, "Picture in Picture", "macOS sent no picture. Move BloodierDisplay to Applications and try again.")
+        }
+    }
+}
+
+@c_fn("bloodier_closing")
+pub fn closing_view(owner: u64, _cmd: u64, _notice: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI } {
+            // macOS is still using the window here, so let go of it afterwards.
+            let view = live_view()
+            if view.raw != 0 { UI.on_main(QuartzRef { raw: owner }, UI.sel(c"bdEnded:"), .Some(quartz_get(view, c"stream")), false) }
+        }
+    }
+}
+
+@c_fn("bloodier_resized")
+pub fn resized_view(_owner: u64, _cmd: u64, _notice: u64) {
+    provide { std.Unsafe } { provide { UI, DisplayAPI, CaptureAPI } { lay_out() } }
+}
+
+priv fn turned_shape(view: QuartzRef) -> Point needs { UI, DisplayAPI } {
+    let wide = view_number(view, c"width").to_f64()
+    let tall = view_number(view, c"height").to_f64()
+    if view_number(view, c"quarters") % 2 == 0 { Point { x: wide, y: tall } } else { Point { x: tall, y: wide } }
+}
+
+priv fn fill_display(view: QuartzRef, display: u64) needs { UI, DisplayAPI, CaptureAPI } {
+    let window = quartz_get(view, c"window")
+    let filled = view_number(view, c"filled")
+    if display == 0 {
+        if filled == 0 { return }
+        let shape = turned_shape(view)
+        keep_number(view, c"filled", 0)
+        CaptureAPI.style(window, 32779)
+        UI.level(window, 3)
+        CaptureAPI.place(window, corner(filled, shape), true)
+        lay_out()
+        return
+    }
+    // The menu bar must stay in reach somewhere.
+    if !lit_elsewhere(display.to_u32()) { let _ = flash(display, PROBLEM, "Picture in Picture", "Filling a display needs a second one."); return }
+    let .Some(screen) = find_screen(display) else { return }
+    keep_number(view, c"filled", display)
+    CaptureAPI.style(window, 0)
+    UI.level(window, 26) // Over the menu bar.
+    CaptureAPI.place(window, UI.bounds(screen), true)
+    lay_out()
+}
+
+// A filled display was unplugged, is now the only one, or has another size.
+priv fn refresh_view() needs { UI, DisplayAPI, CaptureAPI } {
+    let view = live_view()
+    if view.raw == 0 { return }
+    let filled = view_number(view, c"filled")
+    if filled == 0 { return }
+    fill_display(view, if online_displays().contains(filled.to_u32()) && lit_elsewhere(filled.to_u32()) { filled } else { 0 })
+}
+
+// Where a point of the window lies in the picture, from 0 to 1 both ways.
+priv fn picked_point(at: Point, space: Point, size: Point, flipped: bool, quarters: u64) -> Point {
+    let x = at.x - space.x / 2.0
+    let y = at.y - space.y / 2.0
+    if flipped { x = -x }
+    for _ in 0..quarters {
+        let old = x
+        x = -y
+        y = old
+    }
+    Point { x: std.num.clamp(x / size.x + 0.5, 0.0, 1.0), y: std.num.clamp(y / size.y + 0.5, 0.0, 1.0) }
+}
+
+// The box between two such points, inside the part that shows now.
+priv fn cropped(now: QuartzRect, a: Point, b: Point) -> QuartzRect {
+    rect(now.x + std.num.min(a.x, b.x) * now.width, now.y + std.num.min(a.y, b.y) * now.height,
+         (a.x - b.x).abs() * now.width, (a.y - b.y).abs() * now.height)
+}
+
+priv fn keep_part(view: QuartzRef, part: QuartzRect) needs { UI, DisplayAPI, CaptureAPI } {
+    let image = quartz_get(view, c"image")
+    let now = CaptureAPI.part_of(image)
+    keep_number(view, c"width", (view_number(view, c"width").to_f64() / now.width * part.width).round().to_u64())
+    keep_number(view, c"height", (view_number(view, c"height").to_f64() / now.height * part.height).round().to_u64())
+    keep_number(view, c"cropped", if part.width * part.height < 1.0 { 1 } else { 0 })
+    CaptureAPI.keep_part(image, move part)
+}
+
+// The two corners of a box dragged over the picture. Escape or 20 seconds end it.
+priv fn dragged_box(view: QuartzRef) -> Option<QuartzRect> needs { UI, DisplayAPI, CaptureAPI, PanelAPI } {
+    let window = quartz_get(view, c"window")
+    let mark = still_layer()
+    let accent = UI.accent(UI.color_class())
+    UI.border(mark, 2.0)
+    UI.stroke(mark, UI.cg(accent))
+    UI.fill(mark, UI.cg(UI.alpha(accent, 0.25)))
+    CaptureAPI.nest(UI.layer_ref(UI.content(window)), mark)
+    defer CaptureAPI.peel(mark)
+    CaptureAPI.movable(window, false)
+    defer CaptureAPI.movable(window, true)
+    UI.insist(app(), true) // Escape reaches only the active app.
+    UI.focus(window, .None)
+    let _ = flash(pointer_display(), "crop", "Crop the Picture", "Drag a box over the part to keep.")
+    let deadline = UI.date(UI.date_class(), 20.0)
+    let first: Option<Point> = .None
+    while live_view().raw == view.raw {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let .Some(e) = UI.next(window, DRAG_EVENTS | (1 << 1) | (1 << 5), deadline, global_string(UI.default_mode()), true) else { break }
+        UI.ink(CaptureAPI.cross(QuartzRef { raw: UI.find(c"NSCursor") }))
+        let kind = UI.event_type(e)
+        if kind == 10 && UI.key_code(e) == 53 { break }
+        if kind == 1 { first = .Some(UI.location(e)) }
+        let .Some(from) = first else { continue }
+        if kind != 2 && kind != 6 { continue }
+        let to = UI.location(e)
+        let box = rect(std.num.min(from.x, to.x), std.num.min(from.y, to.y), (from.x - to.x).abs(), (from.y - to.y).abs())
+        CaptureAPI.size(mark, rect(0.0, 0.0, box.width, box.height))
+        CaptureAPI.centre(mark, Point { x: box.x + box.width / 2.0, y: box.y + box.height / 2.0 })
+        if kind == 2 { return .Some(move box) }
+    }
+    .None
+}
+
+priv fn crop_view() needs { UI, DisplayAPI, CaptureAPI, PanelAPI } {
+    let view = live_view()
+    // The source can close meanwhile. Hold on to the window until this ends.
+    DisplayAPI.set(quartz_local(), view, quartz_key(c"BDCropping"))
+    defer DisplayAPI.remove(quartz_local(), quartz_key(c"BDCropping"))
+    let .Some(box) = dragged_box(view) else { return }
+    let window = quartz_get(view, c"window")
+    let area = UI.bounds(window)
+    let space = Point { x: area.width, y: area.height }
+    let source = Point { x: view_number(view, c"width").to_f64(), y: view_number(view, c"height").to_f64() }
+    let quarters = view_number(view, c"quarters")
+    let flipped = view_number(view, c"flipped") == 1
+    let size = fitted(space, source, quarters)
+    let a = picked_point(Point { x: box.x, y: box.y }, space, size, flipped, quarters)
+    let b = picked_point(Point { x: box.x + box.width, y: box.y + box.height }, space, size, flipped, quarters)
+    let wide = (a.x - b.x).abs() * size.x
+    let tall = (a.y - b.y).abs() * size.y
+    if wide < 40.0 || tall < 40.0 { return } // A click, or a slip.
+    keep_part(view, cropped(CaptureAPI.part_of(quartz_get(view, c"image")), a, b))
+    // The window shrinks to the box, right where it was drawn.
+    if quarters % 2 == 1 { let old = wide; wide = tall; tall = old }
+    if view_number(view, c"filled") == 0 {
+        CaptureAPI.place(window, rect(area.x + box.x + (box.width - wide) / 2.0, area.y + box.y + (box.height - tall) / 2.0, wide, tall), true)
+    }
+    lay_out()
+}
+
+priv fn edit_capture(value: u64) needs { UI, DisplayAPI, LightAPI, CaptureAPI, PanelAPI } {
+    if value == PICK { pick_source(); return }
+    let view = live_view()
+    if view.raw == 0 { return }
+    match value {
+        END => stop_view(),
+        FLIP => { keep_number(view, c"flipped", 1 - view_number(view, c"flipped")); lay_out() },
+        QUARTER => {
+            keep_number(view, c"quarters", (view_number(view, c"quarters") + 1) % 4)
+            // A floating window turns with its picture.
+            let window = quartz_get(view, c"window")
+            let box = UI.bounds(window)
+            if view_number(view, c"filled") == 0 { CaptureAPI.place(window, rect(box.x + box.width - box.height, box.y, box.height, box.width), true) }
+            lay_out()
+        },
+        POINTER => {
+            let on = 1 - view_number(view, c"pointer")
+            keep_number(view, c"pointer", on)
+            CaptureAPI.pointer(quartz_get(view, c"config"), on == 1)
+            CaptureAPI.update(quartz_get(view, c"stream"), quartz_get(view, c"config"), 0)
+        },
+        FLOAT => fill_display(view, 0),
+        CROP => crop_view(),
+        WHOLE => {
+            keep_part(view, rect(0.0, 0.0, 1.0, 1.0))
+            let shape = turned_shape(view)
+            if view_number(view, c"filled") == 0 { CaptureAPI.place(quartz_get(view, c"window"), corner(pointer_display(), shape), true) }
+            lay_out()
+        },
+        _ => if value >= FILL { fill_display(view, value - FILL) } else {
+            keep_number(view, c"pace", value - PACE)
+            // One frame at most in this part of a second, as macOS stores a time.
+            CaptureAPI.pace(quartz_get(view, c"config"), [1i64, PACES[value - PACE].to_i64() + (1i64 << 32), 0])
+            CaptureAPI.update(quartz_get(view, c"stream"), quartz_get(view, c"config"), 0)
+        },
+    }
+}
+
+priv fn capture_menu(mut rows: Vec<Row>) needs { UI, DisplayAPI } {
+    let view = live_view()
+    if view.raw == 0 { rows.push(button_row(0, "Picture in Picture…", Button { op: CAPTURE, value: PICK })); return }
+    add_row(mut rows, 0, "Picture in Picture", "group", 0, true)
+    let filled = view_number(view, c"filled")
+    let items: Vec<Row> = [button_row(1, "Floating Window", Button { op: CAPTURE, value: FLOAT })]
+    items[0].selected = filled == 0
+    for i in 0..platform_count() {
+        let id = platform_tile(i).id
+        if !lit_elsewhere(id.to_u32()) { continue }
+        add_choice(mut items, 1, "Fill ${screen_name(id)}", Button { op: CAPTURE, value: FILL + id }, filled == id)
+    }
+    items.push(separator_row(1))
+    add_choice(mut items, 1, "Flip Left to Right", Button { op: CAPTURE, value: FLIP }, view_number(view, c"flipped") == 1)
+    items.push(button_row(1, "Rotate by 90°", Button { op: CAPTURE, value: QUARTER }))
+    add_choice(mut items, 1, "Show the Pointer", Button { op: CAPTURE, value: POINTER }, view_number(view, c"pointer") == 1)
+    items.push(button_row(1, "Crop…", Button { op: CAPTURE, value: CROP }))
+    if view_number(view, c"cropped") == 1 { items.push(button_row(1, "Show All of It", Button { op: CAPTURE, value: WHOLE })) }
+    add_row(mut items, 1, "Frames a Second", "group", 0, false)
+    for i in 0u64..4 { add_choice(mut items, 2, "${PACES[i]}", Button { op: CAPTURE, value: PACE + i }, view_number(view, c"pace") == i) }
+    items.push(separator_row(1))
+    items.push(button_row(1, "Show Something Else…", Button { op: CAPTURE, value: PICK }))
+    items.push(button_row(1, "Stop", Button { op: CAPTURE, value: END }))
+    for item in move items { rows.push(move item) }
+}

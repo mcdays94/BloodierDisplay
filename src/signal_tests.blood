@@ -1,0 +1,17 @@
+namespace bloodier
+
+test "colour modes read as people write them" {
+    assert signal_name("RGBFullRange", 8) == "RGB · Full Range · 8-bit"
+    assert signal_name("YCbCr444LimitedRange", 10) == "YCbCr 4:4:4 · Limited Range · 10-bit"
+    assert signal_name("HDR10_422LimitedRange", 12) == "YCbCr 4:2:2 · Limited Range · 12-bit"
+    assert signal_name("YCbCr420LimitedRange", 8) == "YCbCr 4:2:0 · Limited Range · 8-bit"
+    assert signal_name("auto", 8) == "auto · 8-bit"
+}
+
+test "the signal command lists, chooses and forgets" {
+    assert parse(["signal", "5"]) == .Panel { action: Button { op: SIGNAL, display: 5 }, read: true, dry: false }
+    assert parse(["signal", "5", "2", "--dry-run"]) == .Panel { action: Button { op: SIGNAL, display: 5, value: 2 }, read: false, dry: true }
+    assert parse(["signal", "5", "0"]) == .Panel { action: Button { op: SIGNAL, display: 5 }, read: false, dry: false }
+    assert parse(["signal", "5", "rgb"]) == .Invalid && parse(["signal"]) == .Invalid
+    assert row_identifier(button_row(0, "", Button { op: SIGNAL, display: 5, value: 3 })) == "bd.signal.5.3"
+}

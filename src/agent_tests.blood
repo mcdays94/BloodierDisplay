@@ -1,0 +1,26 @@
+namespace bloodier
+
+test "an AI tool can use commands, but not start the app, wait forever or ask for a password" {
+    assert agent_can(["list"]) && agent_can(["brightness", "5", "40"]) && agent_can(["size", "dell", "larger"])
+    assert !agent_can([]) && !agent_can(["mcp"]) && !agent_can(["size", "5", "add"]) && !agent_can(["size", "5", "remove"]) && !agent_can(["settings", "save", "x"])
+    assert !agent_can(["brightness", "5", "400"]) && !agent_can(["rm", "-rf"])
+    assert !agent_can(["list", "--watch"]) && !agent_can(["list", "--json", "--watch"]) && agent_can(["list", "--json"])
+}
+
+priv fn answered(text: str) -> str needs { AgentAPI, RuleAPI, UI, DisplayAPI } { answer(bytes_of(text)) }
+
+test "the AI connection answers requests and stays silent on notices" {
+    provide { std.Unsafe } { provide { AgentAPI, RuleAPI, UI, DisplayAPI } {
+        assert answered("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+        assert answered("not json") == "" && answered("[1]") == ""
+        assert answered("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"
+        let hello = answered("{\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+        assert hello.contains("\"id\":\"a\"") && hello.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert answered("{\"id\":1,\"method\":\"tools/list\"}").contains("\"name\":\"displays\"")
+        assert answered("{\"id\":1,\"method\":\"other\"}").contains("-32601")
+        assert answered("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"displays\",\"arguments\":{\"words\":[\"mcp\"]}}}").contains("\"isError\":true")
+        for odd in ["{\"id\":1,\"method\":5}", "{\"id\":1,\"method\":\"tools/call\",\"params\":3}", "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"arguments\":{\"words\":{}}}}"] {
+            assert answered(odd).starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,")
+        }
+    } }
+}

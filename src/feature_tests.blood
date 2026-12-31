@@ -169,23 +169,23 @@ test "favourites refuse ambiguous, malformed, missing or unusable timings" {
 test "opt-in shortcuts have distinct physical keys and bounded steps" {
     assert modifiers(0) == 0 && modifiers(3) == 0
     assert modifiers(1) != 0 && modifiers(2) != 0 && modifiers(1) != modifiers(2)
-    for i in 1..=KEY_COUNT {
-        assert key_code(i) < 128
-        for j in 1..i { assert key_code(j) != key_code(i) }
+    for i in KEY_IDS {
+        assert key_code(i) < 128 && i != DIMMER_KEY && i != BRIGHTER_KEY
+        for j in KEY_IDS { assert i == j || key_code(j) != key_code(i) }
     }
-    assert chosen_keys(4, 2) == [4u64] && chosen_keys(0, 0).len() == KEY_COUNT
-    assert step_light(Brightness { method: "native", percent: 2 }, false) == 0
-    assert step_light(Brightness { method: "native", percent: 99 }, true) == 100
-    assert step_light(Brightness { method: "software", percent: 12, minimum: 10 }, false) == 10
-    assert step_light(Brightness { method: "ddc", percent: 65 }, false) == 60
+    assert chosen_keys(4, 2) == [4u64] && chosen_keys(0, 0).len() == KEY_IDS.len()
+    assert step_light(Brightness { method: "native", percent: 2 }, false, 5) == 0
+    assert step_light(Brightness { method: "native", percent: 99 }, true, 5) == 100
+    assert step_light(Brightness { method: "software", percent: 12, minimum: 10 }, false, 5) == 10
+    assert step_light(Brightness { method: "ddc", percent: 65 }, false, 5) == 60
 }
 
 test "macOS screenshot keys cannot be registered, chosen or bulk assigned" {
     assert !registrable(5, 2) && !registrable(6, 2)
     assert registrable(5, 1) && registrable(6, 1) && registrable(4, 2) && registrable(7, 2)
     assert !registrable(1, 0) && !registrable(8, 1)
-    assert chosen_keys(0, 1).len() == 7
-    assert chosen_keys(0, 2) == [1u64, 2, 3, 4, 7]
+    assert chosen_keys(0, 1).len() == 14
+    assert chosen_keys(0, 2) == [1u64, 2, 10, 11, 12, 13, 14, 16, 15, 3, 4, 7]
     provide { std.sys.Stdio.Capture, KeyTest(false, true) } {
         assert replace_key(5, 2, 0, 0) is .None
         assert replace_key(6, 2, 1, 77) is .None
@@ -196,7 +196,7 @@ test "macOS screenshot keys cannot be registered, chosen or bulk assigned" {
         assert std.sys.Stdio.Capture.stderr_text()? == "save 5 0\nreserve 6 1\nsave 6 1\n"
     }
     let rows: Vec<Row> = []
-    shortcut_rows(mut rows, [KeyState { id: 5, choice: 2, conflict: true }, KeyState { id: 7, choice: 2 }], 0, "")
+    shortcut_rows(mut rows, [KeyState { id: 5, choice: 2, conflict: true }, KeyState { id: 7, choice: 2 }], 0, "", 5, 0)
     let blocked = 0u64
     for row in rows {
         assert row_action(row).button.value != 17
@@ -229,7 +229,7 @@ test "three-display map uses the same snap target as the CLI at a shared edge" {
     assert contains_point(centre, edge)
     assert !contains_point(left, Point { x: left.x + left.width, y: edge.y })
     let preview = v.clone()
-    let move_to = nearest(v, 3, -1920, -90, mut preview[..])
+    let move_to = nearest(v, 3, -1920, -90, 80, mut preview[..])
     assert move_to == Placement { display: 3, anchor: 1, side: LEFT }
     assert parse(["move", "3", "left", "1", "--dry-run"]) == Command.Arrange { action: move_to, dry: true }
     assert preview[2].x == -1920 && preview[2].y == -90

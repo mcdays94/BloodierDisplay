@@ -1,0 +1,67 @@
+namespace bloodier
+
+priv fn placed_tile(id: u64, x: i64, y: i64, width: i64, height: i64) -> Tile {
+    Tile { id, x, y, width, height, main: x == 0 && y == 0, active: true, mirrored: false }
+}
+
+priv fn laptop_and_monitor(x: i64, y: i64) -> Vec<Tile> { [placed_tile(1, 0, 0, 1512, 982), placed_tile(5, x, y, 1600, 900)] }
+
+test "a set of displays has one key in any order" {
+    assert places_key(["B", "A", "C"]) == "places.v1.A+B+C" && places_key(["C", "B", "A"]) == "places.v1.A+B+C"
+    assert places_key(["A", "B"]) != places_key(["A", "C"])
+}
+
+test "saved places return to the same displays with new IDs in another order" {
+    let text = places_text(["LAP", "DELL"], laptop_and_monitor(-1600, 41))
+    assert text == "LAP=0:0:1512:982 DELL=-1600:41:1600:900"
+    let now = [placed_tile(9, 0, 0, 1600, 900), placed_tile(1, 1600, 0, 1512, 982)]
+    assert saved_places(text, ["DELL", "LAP"], now) == .Some([placed_tile(9, -1600, 41, 1600, 900), placed_tile(1, 0, 0, 1512, 982)])
+}
+
+test "unreadable places are left alone" {
+    let now = laptop_and_monitor(1512, 0)
+    for text in ["", "LAP=0:0:1512:982", "LAP=0:0:1512:982 DELL=1512:0:1600", "LAP=0:0:1512:982 DELL=a:0:1600:900",
+                 "LAP=0:0:1512:982 OTHER=1512:0:1600:900", "LAP=0:0:1512:982 DELL=100:0:1600:900", "LAP=0:0:1512:982 DELL=4000:0:1600:900"] {
+        assert saved_places(text, ["LAP", "DELL"], now) is .None
+    }
+}
+
+test "a display with another size keeps its edge and alignment" {
+    let at: Vec<(i64, i64, i64, i64)> = [
+        (1512, 0, 1512, 0), (1512, 82, 1512, -98), (1512, 41, 1512, -49), // Right: top, bottom and centre.
+        (-1600, 0, -1920, 0), (0, -900, 0, -1080), (0, 982, 0, 982),      // Left, above and below.
+        (-88, -900, -408, -1080), (1512, 491, 1512, 491), (1512, -450, 1512, -540), // Right edges, and two free offsets.
+    ]
+    for (x, y, new_x, new_y) in at {
+        let now = [placed_tile(1, 0, 0, 1512, 982), placed_tile(5, 1512, 0, 1920, 1080)]
+        assert settled(laptop_and_monitor(x, y), now) == .Some([placed_tile(1, 0, 0, 1512, 982), placed_tile(5, new_x, new_y, 1920, 1080)])
+    }
+}
+
+test "a chain of displays settles outwards from the main one" {
+    let saved: Vec<Tile> = [placed_tile(3, 3112, 0, 1000, 900), placed_tile(1, 0, 0, 1512, 982), placed_tile(5, 1512, 0, 1600, 900)]
+    let now = [placed_tile(3, 0, 0, 1000, 900), placed_tile(1, 1000, 0, 1512, 982), placed_tile(5, 2512, 0, 1920, 1080)]
+    assert settled(saved, now) == .Some([placed_tile(3, 3432, 0, 1000, 900), placed_tile(1, 0, 0, 1512, 982), placed_tile(5, 1512, 0, 1920, 1080)])
+}
+
+test "places are kept for the session only after they worked" {
+    provide { std.sys.Stdio.Capture } {
+        let before = pair()
+        let after = pair()
+        after[0] = Tile { x: 1440, main: false, ..after[0] }
+        after[1] = Tile { x: 0, main: true, ..after[1] }
+        provide { DeskTest(true, 0) } { assert place_again(before, after) == 0 }
+        provide { DeskTest(true, 2) } { assert place_again(before, after) == 1001 }
+        provide { DeskTest(true, 1) } { assert place_again(before, after) == -1 }
+        assert std.sys.Stdio.Capture.stderr_text()? == "1440>0 app\n0>0 session\n1440>0 app\n0>0 session\n0>1440 app\n1440>0 app\n"
+    }
+}
+
+test "a change of size does not make wrong places worth keeping" {
+    let now = laptop_and_monitor(-1600, 41)
+    let text = places_text(["LAP", "DELL"], now)
+    assert !resized(text, now) && !resized(text, laptop_and_monitor(1512, 0)) // The same, and moved by hand.
+    now[1].width = 1920
+    now[1].height = 1080
+    assert resized(text, now)
+}

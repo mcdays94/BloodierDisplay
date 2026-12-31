@@ -84,7 +84,7 @@ test "mirrors do not advertise a single-display change" {
     add_display(mut rows, s)
     assert rows.len() == 3
     assert rows[0].kind == "header" && rows[0].title == "Panel · Main · Mirrored"
-    assert rows[1].kind == "label"
+    assert rows[1].kind == "current"
     assert rows[2].kind == "label" && rows[2].detail == "Mirrored displays share one mode."
     for row in rows { assert row_action(row).button.op == 0 }
 }
@@ -105,6 +105,8 @@ test "an inactive screen says so once and keeps no stale mode or action" {
 test "only explicit commands with exact arguments can write" {
     assert parse([]) == Command.App
     assert parse(["menu", "--json"]) == Command.Menu
+    assert parse(["list"]) == .List { json: false, watch: false } && parse(["list", "--json", "--watch"]) == .List { json: true, watch: true }
+    assert parse(["list", "--watch"]) == .List { json: false, watch: true } && parse(["list", "--watch", "now"]) == .Invalid && parse(["list", "--json", "--json"]) == .Invalid
     assert parse(["set", "7", "12", "--dry-run"]) == Command.Set { display: 7, mode: 12, dry_run: true }
     assert parse(["set", "7", "12"]) == Command.Set { display: 7, mode: 12, dry_run: false }
     assert parse(["set", "7", "12", "--dryrun"]) == Command.Invalid
@@ -141,8 +143,8 @@ priv layer Recorder(move keep: bool, move failure: u64): Driver needs { std.sys.
 test "dry runs and no-op selections never invoke the driver" {
     provide { std.sys.Stdio.Capture, Recorder(false, 0) } {
         let s = fixture()
-        assert switch_mode(s, 12, true).code == 0
-        assert switch_mode(s, 11, false).code == 0
+        assert switch_mode(s, 12, true, false).code == 0
+        assert switch_mode(s, 11, false, false).code == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
@@ -150,42 +152,42 @@ test "dry runs and no-op selections never invoke the driver" {
 test "ineligible targets and offline screens cannot start a preview" {
     provide { std.sys.Stdio.Capture, Recorder(false, 0) } {
         let s = fixture()
-        assert switch_mode(s, 99, false).code == 1
+        assert switch_mode(s, 99, false, false).code == 1
         s.modes.push(Mode { id: 14, usable: false, ..s.display.current })
-        assert switch_mode(s, 14, false).code == 1
+        assert switch_mode(s, 14, false, false).code == 1
         s.display.mirrored = true
-        assert switch_mode(s, 12, false).code == 1
+        assert switch_mode(s, 12, false, false).code == 1
         s.display.mirrored = false
         s.display.active = false
-        assert switch_mode(s, 12, false).code == 1
+        assert switch_mode(s, 12, false, false).code == 1
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
 test "a rejected or expired preview restores the old mode without saving it" {
     provide { std.sys.Stdio.Capture, Recorder(false, 0) } {
-        assert switch_mode(fixture(), 12, false).code == 3
+        assert switch_mode(fixture(), 12, false, false).code == 3
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>11 app\n"
     }
 }
 
 test "only an accepted preview writes the login session" {
     provide { std.sys.Stdio.Capture, Recorder(true, 0) } {
-        assert switch_mode(fixture(), 12, false).code == 0
+        assert switch_mode(fixture(), 12, false, false).code == 0
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>12 session\n"
     }
 }
 
 test "a stale display aborts before confirmation" {
     provide { std.sys.Stdio.Capture, Recorder(true, 1) } {
-        assert switch_mode(fixture(), 12, false).code == 1
+        assert switch_mode(fixture(), 12, false, false).code == 1
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n"
     }
 }
 
 test "a substituted preview restores from the observed mode without prompting" {
     provide { std.sys.Stdio.Capture, Recorder(true, 4) } {
-        let result = switch_mode(fixture(), 12, false)
+        let result = switch_mode(fixture(), 12, false, false)
         assert result.code == 1 && result.message.contains("original mode is active")
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n7 19>11 app\n"
     }
@@ -193,7 +195,7 @@ test "a substituted preview restores from the observed mode without prompting" {
 
 test "a change after substitution stops recovery and reports how to release the preview" {
     provide { std.sys.Stdio.Capture, Recorder(true, 5) } {
-        let result = switch_mode(fixture(), 12, false)
+        let result = switch_mode(fixture(), 12, false, false)
         assert result.code == 1 && result.message.contains("Quit BloodierDisplay")
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n7 19>11 app\n"
     }
@@ -201,22 +203,48 @@ test "a change after substitution stops recovery and reports how to release the 
 
 test "a lost display after a preview never triggers a blind rollback" {
     provide { std.sys.Stdio.Capture, Recorder(true, 6) } {
-        assert switch_mode(fixture(), 12, false).code == 1
+        assert switch_mode(fixture(), 12, false, false).code == 1
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\n"
     }
 }
 
 test "session failure triggers rollback and an error" {
     provide { std.sys.Stdio.Capture, Recorder(true, 2) } {
-        assert switch_mode(fixture(), 12, false).code == 1
+        assert switch_mode(fixture(), 12, false, false).code == 1
         assert std.sys.Stdio.Capture.stderr_text()? == "7 11>12 app\nask\n7 12>12 session\n7 12>11 app\n"
     }
 }
 
 test "rollback failure never claims success" {
     provide { std.sys.Stdio.Capture, Recorder(false, 3) } {
-        let outcome = switch_mode(fixture(), 12, false)
+        let outcome = switch_mode(fixture(), 12, false, false)
         assert outcome.code == 1
         assert outcome.message.contains("Could not restore")
     }
+}
+
+test "a display can go by its name, the start of it, its UUID or its place" {
+    assert display_places(["brightness", "dell", "40"]) == [1u64] && display_places(["mirror", "main", "Desk"]) == [1u64, 2]
+    assert display_places(["move", "dell", "left", "built-in"]) == [1u64, 3] && display_places(["mirror", "1", "dell"]) == [2u64]
+    assert display_places(["automation", "same-brightness", "dell", "off"]) == [2u64]
+    // Not where a command takes no display, or has one already.
+    let quiet: Vec<Vec<str>> = [["brightness", "5", "40"], ["automation", "dark-room", "on"], ["appearance", "dark-mode", "on"],
+                                ["pip", "flip"], ["list", "--json"], ["identify"], ["help"], ["--version"]]
+    for words in quiet { assert display_places(words).is_empty() }
+    assert display_places(["pip", "dell"]) == [1u64] && display_places([]).is_empty()
+    assert parse(with_ids(["size", "dell", "larger"])) == parse(["size", "1", "larger"])
+    assert parse(with_ids(["size", "dell", "huge"])) == .Invalid
+    let uuid = "A1B2C3D4-0000-4000-8000-123456789ABC"
+    for word in ["DELL P2725HE", "dell p2725he", "dell-p2725he", "a1b2c3d4-0000-4000-8000-123456789abc"] {
+        assert display_answers("DELL P2725HE", uuid, squeeze(word), true)
+    }
+    assert display_answers("DELL P2725HE", uuid, squeeze("dell"), false) && !display_answers("DELL P2725HE", uuid, squeeze("dell"), true)
+    assert !display_answers("DELL P2725HE", uuid, squeeze("2725"), false)
+}
+
+test "a mistyped command shows its own help" {
+    let text = usage("brightness")
+    assert text.contains("bloodier brightness DISPLAY up|down") && text.contains("Do what the brightness keys do") && !text.contains("bloodier dim")
+    assert usage("size").contains("hide-notch") && !usage("size").contains("bloodier brightness")
+    for word in ["", "nonsense", "bright"] { assert usage(word).contains("bloodier help") }
 }

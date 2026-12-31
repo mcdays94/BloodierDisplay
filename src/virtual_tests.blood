@@ -1,7 +1,7 @@
 namespace bloodier
 
 test "the virtual screen signature requires the vendor, model and serial" {
-    assert virtual_product(0x4244, 1, 1)
+    assert virtual_product(0x4244, 1, 1) && virtual_product(0x4244, 1, 4) && !virtual_product(0x4244, 1, 5)
     assert !virtual_product(612, 1, 1)
     assert !virtual_product(0x4244, 1, 0)
     assert !virtual_product(0x4244, 2, 1)
@@ -38,7 +38,7 @@ test "a stale virtual verification timer cannot complete a different action" {
         DisplayAPI.set(local, next, quartz_key(c"BDConnecting"))
         virtual_connected(0, 0, timer.raw)
         assert busy() && quartz_get(local, c"BDConnecting").raw == next.raw
-        detach_virtual()
+        detach_virtual(0)
         finish_action()
     }
 }
@@ -47,6 +47,30 @@ test "virtual screens accept portrait, high refresh and bounded HiDPI modes" {
     assert virtual_spec("1080x1920@60") == .Some(VirtualSpec { width: 1080, height: 1920, hz: 60, scale: 1 })
     assert virtual_spec(" 1440x900@120 2x ") == .Some(VirtualSpec { width: 1440, height: 900, hz: 120, scale: 2 })
     assert virtual_spec("4096x2160@24").is_some()
+    assert virtual_spec("1440x900:2x") == virtual_spec("1440x900@60 2x") && virtual_spec("800x600@59.94") is .None
+}
+
+test "a command carries a virtual screen's size in one number" {
+    for text in ["1080x1920@60", "1440x900@120 2x", "4096x2160@24", "480x480@60"] {
+        let spec = virtual_spec(text).get()?
+        assert unpacked(packed(spec)) == text && packed(spec) > 100
+    }
+    assert parse(["virtual", "1440x900:2x"]) == .Tell { action: Button { op: VIRTUAL_SCREEN, value: packed(virtual_spec("1440x900@60 2x").get()?) } }
+    assert parse(["virtual"]) == .Invalid && parse(["virtual", "9999x600"]) == .Invalid
+}
+
+test "several virtual screens list their own way out and stop at four" {
+    let none: Vec<Row> = []
+    virtual_rows(mut none, [], false, false)
+    assert none.len() == 7 && none[1].title == "Add a Screen"
+    let made: Vec<Row> = [button_row(1, "Disconnect Display #7", Button { op: VIRTUAL_SCREEN, value: REMOVE + 1 })]
+    let one: Vec<Row> = []
+    virtual_rows(mut one, made.clone(), true, true)
+    assert one[0].selected && one[1].button == .Some(Button { op: VIRTUAL_SCREEN, value: 11 }) && one[2].selected && one.len() == 10
+    for _ in 0..3 { made.push(made[0].clone()) }
+    let full: Vec<Row> = []
+    virtual_rows(mut full, move made, true, false)
+    assert full.len() == 6 && full[5].title == "Connect When the App Opens" && !full[5].selected
 }
 
 test "virtual screens share one scale and enforce the first mode's backing dimensions" {
@@ -71,7 +95,7 @@ test "a saved virtual desktop size cannot substitute for the requested HiDPI mod
 }
 
 test "virtual screens reject excessive backing sizes and invalid timings" {
-    for spec in ["0x0@60", "800x600", "1024x768@0", "800x600@121", "1920x1200@60 2x",
+    for spec in ["0x0@60", "1024x768@0", "800x600@121", "1920x1200@60 2x",
                  "4096x4096@60", "4294967295x4294967295@60", "800x600@60 3x", "1920x@60"] {
         assert virtual_spec(spec) is .None
     }

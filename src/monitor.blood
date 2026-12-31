@@ -5,6 +5,10 @@ namespace bloodier
 priv const CONTROLS: u64 = 35
 priv const CONTRAST: u64 = 36
 priv const INPUT: u64 = 37
+priv const TONES: u64 = 42
+priv const TUNE: u64 = 43 // The value holds the control's code times 65536 and its new value.
+priv const PRESET_CODE: u8 = 0x14
+priv const POWER_CODE: u8 = 0xd6
 
 // Offered when a monitor does not list its inputs.
 priv const COMMON_INPUTS: [u64; 5] = [15, 16, 17, 18, 27]
@@ -48,8 +52,39 @@ priv fn names_input(wanted: Vec<u8>, name: str) -> bool {
     wanted == full || (name.ends_with(" 1") && wanted == full[..full.len() - 1])
 }
 
+// str.split and str.contains bring 7 KB of fast searching with them. These texts
+// are short.
+priv fn pieces(text: str, mark: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while !mark.is_empty() && i + mark.len() <= text.len() {
+        // Bytes, because a slice may not start inside a letter such as "ç".
+        let same = 0u64
+        while same < mark.len() && text.byte(i + same) == mark.byte(same) { same = same + 1 }
+        if same == mark.len() {
+            found.push(text[start..i].clone())
+            start = i + mark.len()
+            i = start
+        } else { i = i + 1 }
+    }
+    found.push(text[start..].clone())
+    move found
+}
+
+priv fn holds(text: str, word: str) -> bool { pieces(text, word).len() > 1 }
+
+priv fn joined(words: Vec<str>, separator: str) -> str {
+    let text = ""
+    for i in 0..words.len() {
+        if i != 0 { text.push(separator) }
+        text.push(words[i])
+    }
+    move text
+}
+
 priv fn choice_names(choices: Vec<InputChoice>) -> str {
-    std.text.join([c.name.clone() for c in choices], ", ")
+    joined([c.name.clone() for c in choices], ", ")
 }
 
 // Accept a number, or a name such as usb-c, hdmi, hdmi-1 or dp1.
@@ -71,64 +106,79 @@ priv fn hex_digit(c: u8) -> Option<u64> {
     .None
 }
 
-// Find 60(1B 0F 11) inside vcp(...). None means the text stops too early to
-// tell. An empty list means the monitor does not name its inputs.
-priv fn find_inputs(text: [u8]) -> Option<Vec<u64>> {
+// A name you chose comes first. Zero means no such input.
+priv fn chosen_input(state: Inputs, text: str) -> u64 {
+    for c in state.choices { if squeeze(c.name) == squeeze(text) { return c.code } }
+    input_code(text) ?? 0
+}
+
+// The part inside vcp(...). None means the closing bracket is still missing.
+priv fn vcp_part(text: [u8]) -> Option<str> {
     let i = 0u64
     while i + 4 <= text.len() && (text[i] != 118 || text[i + 1] != 99 || text[i + 2] != 112 || text[i + 3] != 40) { i += 1 }
-    i += 4
-    let found: Vec<u64> = []
+    let start = i + 4
     let depth = 1u64
-    let code = 0u64
-    while i < text.len() {
-        let c = text[i]
-        i += 1
-        if c == 40 { depth += 1 }
-        if c == 41 {
-            depth -= 1
-            if depth == 0 || (depth == 1 && code == 0x60) { return .Some(move found) }
-        }
-        let .Some(high) = hex_digit(c) else { continue }
-        if i == text.len() { return .None }
-        let .Some(low) = hex_digit(text[i]) else { continue }
-        i += 1
-        let value = high * 16 + low
-        if depth == 1 { code = value }
-        else if depth == 2 && code == 0x60 && value != 0 && !found.contains(value) { found.push(value) }
+    let part = ""
+    for k in start..std.num.max(start, text.len()) {
+        if text[k] == 40 { depth += 1 }
+        if text[k] == 41 { depth -= 1 }
+        if depth == 0 { return .Some(move part) }
+        if text[k] < 128 { std.text.push_char(mut part, std.text.Char(text[k].to_u32())) }
     }
     .None
 }
 
+// The values a monitor lists after a control, as in 60(1B 0F 11). None means it
+// does not list that control at all.
+priv fn listed(part: str, wanted: u8) -> Option<Vec<u64>> {
+    let found: Vec<u64> = []
+    let known = false
+    let depth = 0u64
+    let code = 0u64
+    let i = 0u64
+    while i < part.len() {
+        let c = part.byte(i)
+        i += 1
+        if c == 40 { depth += 1 }
+        if c == 41 && depth > 0 { depth -= 1 }
+        let .Some(high) = hex_digit(c) else { continue }
+        if i == part.len() { break }
+        let .Some(low) = hex_digit(part.byte(i)) else { continue }
+        i += 1
+        let value = high * 16 + low
+        if depth == 0 { code = value }
+        if code != wanted.to_u64() { continue }
+        if depth == 0 { known = true }
+        else if depth == 1 && value != 0 && !found.contains(value) { found.push(value) }
+    }
+    if known { .Some(move found) } else { .None }
+}
+
 // None means the monitor did not answer. Each piece holds up to 32 bytes of
-// text and an empty one marks the end. Reading stops at the end of the input
-// list, which is usually well before that.
-priv fn ask_inputs(display: u64) -> Option<Vec<u64>> needs { LightIO } {
+// text and an empty one marks the end.
+priv fn ask_controls(display: u64) -> Option<str> needs { LightIO } {
     let text: Vec<u8> = []
     while text.len() < 2048 {
         let offset = text.len()
         let reply = ask(display, [0x83, 0xf3, (offset / 256).to_u8(), (offset % 256).to_u8()], 38)?
         let end = reply[1].to_u64() - 0x80 + 2
-        if end == 5 { return .Some([]) }
+        if end == 5 { return .Some("") }
         for byte in reply[5..end] { text.push(byte) }
-        if find_inputs(text) is .Some(list) { return .Some(move list) }
+        if vcp_part(text) is .Some(part) { return .Some(move part) }
     }
     .None
 }
 
-// The list never changes, so ask each monitor once while the app is open.
-priv fn known_inputs(display: u64) -> Vec<u64> needs { UI, DisplayAPI, LightIO } {
+// The list never changes, but reading it takes most of a second. Ask each
+// monitor once, ever.
+priv fn known_controls(display: u64) -> str needs { UI, DisplayAPI, LightIO } {
     let uuid = platform_identity(display)
-    let key = ns("BDInputs.$uuid")
-    if !uuid.is_empty() && DisplayAPI.get(quartz_local(), key) is .Some(saved) {
-        let codes: Vec<u64> = []
-        for word in quartz_text(saved).split(" ") { if number(word) is .Some(code) { codes.push(code) } }
-        return move codes
-    }
-    let .Some(codes) = ask_inputs(display) else { return [] }
-    let text = "listed"
-    for code in codes { text.push(" $code") }
-    if !uuid.is_empty() { DisplayAPI.set(quartz_local(), ns(text), key) }
-    move codes
+    let key = "controls.v1.$uuid"
+    let saved = if uuid.is_empty() { "" } else { setting(key) }
+    if !saved.is_empty() { return if saved == "none" { "" } else { saved } }
+    let .Some(part) = ask_controls(display) else { return "" }
+    if !uuid.is_empty() && part.len() <= 1024 { let _ = store_setting(key, if part.is_empty() { "none" } else { part.clone() }) }
+    part
 }
 
 priv fn input_state(current: u64, move codes: Vec<u64>) -> Inputs {
@@ -144,30 +194,38 @@ priv fn shown_input(state: Inputs, code: u64) -> str {
 }
 
 // Dell repeats the input in the high byte.
-priv fn read_input(display: u64) -> Option<u64> needs { LightIO } {
-    let now = read_vcp(display, INPUT_CODE)?
+priv fn read_code(display: u64, code: u8) -> Option<u64> needs { LightIO } {
+    let now = read_vcp(display, code)?
     .Some(now.value % 256)
 }
 
+priv fn input_key(uuid: str, code: u64) -> str { "input.v1.$uuid.$code" }
+
 priv fn read_inputs(panel: Panel) -> Option<Inputs> needs { UI, DisplayAPI, LightIO } {
     if !monitor_ready(panel) { return .None }
-    let current = read_input(panel.id)?
-    .Some(input_state(current, known_inputs(panel.id)))
+    let current = read_code(panel.id, INPUT_CODE)?
+    let state = input_state(current, listed(known_controls(panel.id), INPUT_CODE) ?? [])
+    let uuid = platform_identity(panel.id)
+    for c in mut state.choices {
+        let own = if uuid.is_empty() { "" } else { setting(input_key(uuid, c.code)) }
+        if !own.is_empty() { c.name = move own }
+    }
+    .Some(move state)
 }
 
 @derive(Copy)
 priv enum Switch { Refused, Stayed, Done, Silent }
 
 // A monitor can stop answering while it switches, in either direction.
-priv fn set_input(display: u64, code: u64) -> Switch needs { LightIO } {
+priv fn set_code(display: u64, code: u8, value: u64) -> Switch needs { LightIO } {
     let sent = false
-    let packet = vcp_change(INPUT_CODE, code)
+    let packet = vcp_change(code, value)
     for _ in 0u64..WRITES {
         let empty: Vec<u8> = []
         if !LightIO.monitor(display, packet, mut empty[..]) { return if sent { .Silent } else { .Refused } }
         sent = true
-        let .Some(now) = read_input(display) else { return .Silent }
-        if now == code { return .Done }
+        let .Some(now) = read_code(display, code) else { return .Silent }
+        if now == value % 256 { return .Done }
     }
     .Stayed
 }
@@ -179,32 +237,29 @@ priv fn has_controls(d: Display) -> bool {
     level.method == "ddc" || (level.method == "software" && level.percent < 100)
 }
 
-priv fn control_rows(display: u64, name: str, contrast: Option<Brightness>, inputs: Option<Inputs>) -> Vec<Row> {
+priv fn control_rows(display: u64, name: str, levels: Vec<Brightness>, inputs: Option<Inputs>) -> Vec<Row> {
     let rows: Vec<Row> = []
-    if contrast is .Some(level) {
+    for level in levels {
         rows.push(Row { depth: 0, title: light_title(level), kind: "brightness", display, detail: name.clone(),
                         brightness: .Some(level.clone()) })
-        rows.push(Row { depth: 0, title: "Contrast Level", kind: "group", display })
+        if level.method != "contrast" { continue }
+        add_row(mut rows, 0, "Contrast Level", "group", display, false)
         for value in [100u64, 75, 50, 25] {
-            let item = button_row(1, "$value%", Button { op: CONTRAST, display, value })
-            item.selected = level.percent == value
-            rows.push(move item)
+            add_choice(mut rows, 1, "$value%", Button { op: CONTRAST, display, value }, level.percent == value)
         }
     }
     if inputs is .Some(state) {
         if !rows.is_empty() { rows.push(separator_row(0)) }
-        rows.push(Row { depth: 0, title: "Input", kind: "header", display })
+        add_row(mut rows, 0, "Input", "header", display, false)
         for c in state.choices {
-            let item = button_row(0, c.name.clone(), Button { op: INPUT, display, value: c.code })
-            item.selected = c.code == state.current
-            rows.push(move item)
+            add_choice(mut rows, 0, c.name.clone(), Button { op: INPUT, display, value: c.code }, c.code == state.current)
         }
         if !state.listed {
-            rows.push(Row { depth: 0, title: "Some may not exist", detail: "This monitor does not list its inputs." })
+            add_note(mut rows, 0, "Some may not exist", "This monitor does not list its inputs.")
         }
     }
     if rows.is_empty() {
-        rows.push(Row { depth: 0, title: "No answer from this monitor", detail: "Check that DDC/CI is on in its own menu." })
+        add_note(mut rows, 0, "No answer from this monitor", "Check that DDC/CI is on in its own menu.")
     }
     move rows
 }
@@ -218,16 +273,80 @@ priv fn find_panel(display: u64) -> Option<Panel> needs { DisplayAPI } {
 }
 
 priv fn monitor_rows(display: u64) -> Vec<Row> needs { UI, DisplayAPI, LightIO } {
-    let .Some(panel) = find_panel(display) else { return control_rows(display, "", .None, .None) }
+    let .Some(panel) = find_panel(display) else { return control_rows(display, "", [], .None) }
     let name = ""
     for n in panel_names() { if n.id == display { name = n.name.clone() } }
-    control_rows(display, name, read_method(panel, 4), read_inputs(panel))
+    if !monitor_ready(panel) { return control_rows(display, name, [], .None) }
+    let part = known_controls(display)
+    let levels: Vec<Brightness> = []
+    if read_method(panel, 4) is .Some(level) { levels.push(move level) }
+    for method in [5u64, 6] {
+        if listed(part, knob_code(method)).is_some() && read_method(panel, method) is .Some(level) { levels.push(move level) }
+    }
+    let inputs = read_inputs(panel)
+    let rows = control_rows(display, name, levels, inputs)
+    if inputs is .Some(state) { input_names(mut rows, display, state) }
+    let colour = listed(part, PRESET_CODE).is_some() || listed(part, knob_code(7)).is_some()
+    let off = off_value(listed(part, POWER_CODE) ?? [])
+    if colour || off != 0 { rows.push(separator_row(0)) }
+    if colour { add_row(mut rows, 0, "Monitor Colour", "tones", display, false) }
+    if off != 0 {
+        let item = button_row(0, "Turn Off Monitor", tune(display, POWER_CODE, off))
+        item.detail = "Windows stay on it. Use its power button to turn it on."
+        rows.push(move item)
+    }
+    move rows
+}
+
+// Someone may know "Console" better than "HDMI 1".
+priv fn input_names(mut rows: Vec<Row>, display: u64, state: Inputs) {
+    add_row(mut rows, 0, "Rename Input", "group", display, false)
+    for c in state.choices { rows.push(button_row(1, "${c.name}…", Button { op: RENAME, display, value: c.code })) }
+}
+
+priv fn tune(display: u64, code: u8, value: u64) -> Button { Button { op: TUNE, display, value: code.to_u64() * 65536 + value } }
+
+// 4 turns the panel off but keeps listening. 5 is the power button.
+priv fn off_value(values: Vec<u64>) -> u64 { if values.contains(4) { 4 } else if values.contains(5) { 5 } else { 0 } }
+
+priv fn preset_name(value: u64) -> str {
+    match value {
+        1 => "sRGB", 2 => "Native", 3 => "4000 K", 4 => "5000 K", 5 => "6500 K", 6 => "7500 K", 7 => "8200 K", 8 => "9300 K",
+        9 => "10000 K", 10 => "11500 K", 11 => "User 1", 12 => "User 2", 13 => "User 3", _ => "Preset $value",
+    }
+}
+
+priv fn tone_rows(display: u64) -> Vec<Row> needs { UI, DisplayAPI, LightIO } {
+    let rows: Vec<Row> = []
+    let .Some(panel) = find_panel(display) else { return move rows }
+    let part = known_controls(display)
+    let now = read_code(display, PRESET_CODE) ?? 0
+    for value in listed(part, PRESET_CODE) ?? [] {
+        add_choice(mut rows, 0, preset_name(value), tune(display, PRESET_CODE, value), value == now)
+    }
+    let gains = false
+    for method in 7u64..=9 {
+        if listed(part, knob_code(method)) is .None { continue }
+        let .Some(level) = read_method(panel, method) else { continue }
+        if !gains { rows.push(separator_row(0)); gains = true }
+        rows.push(Row { depth: 0, title: knob_title(method), kind: "brightness", display, detail: screen_name(display), brightness: .Some(move level) })
+    }
+    if rows.is_empty() { add_note(mut rows, 0, "No answer from this monitor", "") }
+    move rows
+}
+
+priv fn send_code(b: Button) needs { UI, DisplayAPI, LightIO } {
+    let code = (b.value / 65536 % 256).to_u8()
+    match set_code(b.display, code, b.value % 65536) {
+        .Done | .Silent => (),
+        _ => explain("The monitor was not changed", "It did not accept the change. Reopen the menu to see its current setting."),
+    }
 }
 
 priv fn switch_input(b: Button) needs { UI, DisplayAPI, LightIO } {
     if find_panel(b.display) is .Some(panel) && read_inputs(panel) is .Some(state) {
         if state.current == b.value { return }
-        match set_input(panel.id, b.value) {
+        match set_code(panel.id, INPUT_CODE, b.value) {
             .Done | .Silent => { return },
             .Stayed => {
                 let _ = flash(panel.id, PROBLEM, "Still on ${shown_input(state, state.current)}",

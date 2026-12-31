@@ -5,18 +5,18 @@ namespace bloodier
 priv const SLEEP_RULE: u64 = 30
 priv const SLEEP_KEY: str = "awake.v1"
 
-priv fn has_rule(rules: str, id: str) -> bool {
-    if id.is_empty() { return false }
-    for token in rules.split(",") {
-        if token == id { return true }
-    }
+priv fn lists(text: str, word: str, separator: str) -> bool {
+    if word.is_empty() { return false }
+    for token in pieces(text, separator) { if token == word { return true } }
     false
 }
+
+priv fn has_rule(rules: str, id: str) -> bool { lists(rules, id, ",") }
 
 priv fn changed_rules(rules: str, id: str) -> str {
     if id.is_empty() { return "" }
     let updated = ""
-    for token in rules.split(",") {
+    for token in pieces(rules, ",") {
         if token.is_empty() || token == id { continue }
         if !updated.is_empty() { updated.push(",") }
         updated.push(token)
@@ -53,11 +53,7 @@ priv fn connected_rule(rules: str) -> Option<bool> needs { DisplayAPI } {
     let connected: Vec<str> = []
     for d in ids {
         if d == 0 || DisplayAPI.online(d) == 0 { return .None }
-        let .Some(uuid) = DisplayAPI.uuid(d) else { return .None }
-        defer DisplayAPI.release(uuid)
-        let .Some(value) = DisplayAPI.uuid_string(0, uuid) else { return .None }
-        defer DisplayAPI.release(value)
-        let id = quartz_text(value)
+        let id = uuid_text(d)
         if id.is_empty() { return .None }
         connected.push(move id)
     }
@@ -167,29 +163,25 @@ priv fn sleep_menu(mut rows: Vec<Row>) needs { UI, DisplayAPI } {
     let live = quartz_get(quartz_local(), c"BDStatus").raw != 0
     let pair = if live { sleep_tokens() } else { 0 }
     let enabled = if live { (pair >> 32) != 0 && (pair & 0xffffffff) != 0 } else { connected_rule(rules) ?? false }
-    rows.push(Row { depth: 0, title: "Prevent Sleep", kind: "group", selected: enabled })
+    add_row(mut rows, 0, "Prevent Sleep", "group", 0, enabled)
     let problem = quartz_text(quartz_get(quartz_local(), c"BDSleepProblem"))
     if live && !problem.is_empty() {
         let retry = button_row(1, "Retry Sleep Rules", Button { op: SLEEP_RULE, value: 2 })
         retry.detail = move problem
         rows.push(move retry)
     }
-    let global = button_row(1, "While BloodierDisplay Is Open", Button { op: SLEEP_RULE, value: 1 })
-    global.selected = has_rule(rules, "*")
-    rows.push(move global)
+    add_choice(mut rows, 1, "While BloodierDisplay Is Open", Button { op: SLEEP_RULE, value: 1 }, has_rule(rules, "*"))
     let heading = false
     for i in 0..platform_count() {
         let panel = platform_panel(i)
         let id = platform_identity(panel.id)
         if id.is_empty() { continue }
         if !heading {
-            rows.push(Row { depth: 1, title: "While connected" })
+            add_note(mut rows, 1, "While connected", "")
             heading = true
         }
         let name = read_display(i).name
-        let item = button_row(1, "$name · #${panel.id}", Button { op: SLEEP_RULE, display: panel.id })
-        item.selected = has_rule(rules, id)
-        rows.push(move item)
+        add_choice(mut rows, 1, "$name · #${panel.id}", Button { op: SLEEP_RULE, display: panel.id }, has_rule(rules, id))
     }
     if !rules.is_empty() {
         rows.push(button_row(1, "Clear All Sleep Rules", Button { op: SLEEP_RULE }))

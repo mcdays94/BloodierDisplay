@@ -1,0 +1,95 @@
+namespace bloodier
+
+// What the --json commands print. The derived std.Json writers took 16 KB for the
+// same text. The tests compare the two.
+priv fn quoted(text: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = "\""
+    let start = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        if c >= 32 && c != 34 && c != 92 { continue }
+        out.push(text[start..i])
+        start = i + 1
+        match c {
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ => {
+                out.push("\\u00")
+                out.push(digits[c / 16..c / 16 + 1])
+                out.push(digits[c % 16..c % 16 + 1])
+            },
+        }
+    }
+    out.push(text[start..])
+    out.push("\"")
+    move out
+}
+
+// The names are one text, such as "id x y". An empty value leaves its name out.
+priv fn object(names: str, values: Vec<str>) -> str {
+    let out = "{"
+    let keys = pieces(names, " ")
+    for i in 0..keys.len() {
+        if values[i].is_empty() { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("\"${keys[i]}\":${values[i]}")
+    }
+    out.push("}")
+    move out
+}
+
+priv fn list_json(items: Vec<str>) -> str { "[${joined(items, ",")}]" }
+
+priv fn mode_json(m: Mode) -> str {
+    object("id width height pixel_width pixel_height millihertz usable hidpi",
+           ["${m.id}", "${m.width}", "${m.height}", "${m.pixel_width}", "${m.pixel_height}", "${m.millihertz}", "${m.usable}", "${m.hidpi}"])
+}
+
+priv fn modes_json(modes: Vec<Mode>) -> str { list_json([mode_json(m) for m in modes]) }
+
+priv fn level_json(level: Brightness) -> str {
+    object("method percent minimum raw_max", [quoted(level.method), "${level.percent}", "${level.minimum}", "${level.raw_max}"])
+}
+
+priv fn some_level_json(level: Option<Brightness>) -> str { if level is .Some(l) { level_json(l) } else { "null" } }
+
+priv fn display_json(d: Display) -> str {
+    object("id name main built_in active mirrored current x y brightness",
+           ["${d.id}", quoted(d.name), "${d.main}", "${d.built_in}", "${d.active}", "${d.mirrored}", mode_json(d.current), "${d.x}", "${d.y}", some_level_json(d.brightness)])
+}
+
+priv fn tiles_json(tiles: Vec<Tile>) -> str {
+    list_json([object("id x y width height main active mirrored",
+                      ["${t.id}", "${t.x}", "${t.y}", "${t.width}", "${t.height}", "${t.main}", "${t.active}", "${t.mirrored}"]) for t in tiles])
+}
+
+priv fn slots_json(slots: Vec<SavedMode>) -> str {
+    list_json([object("slot title occupied mode",
+                      ["${s.slot}", quoted(s.title), "${s.occupied}", if s.mode is .Some(m) { mode_json(m) } else { "null" }]) for s in slots])
+}
+
+priv fn inputs_json(state: Inputs) -> str {
+    object("current listed choices",
+           ["${state.current}", "${state.listed}", list_json([object("code name", ["${c.code}", quoted(c.name)]) for c in state.choices])])
+}
+
+priv fn row_json(row: Row) -> str {
+    object("depth title kind display mode selected brightness button placement layout scale detail names", [
+        "${row.depth}", quoted(row.title), quoted(row.kind), "${row.display}", "${row.mode}", "${row.selected}", some_level_json(row.brightness),
+        if row.button is .Some(b) { object("op display value", ["${b.op}", "${b.display}", "${b.value}"]) } else { "null" },
+        if row.placement is .Some(p) {
+            object("display anchor side alignment shift", ["${p.display}", "${p.anchor}", "${p.side}", "${p.alignment}", "${p.shift}"])
+        } else { "null" },
+        if row.layout is .Some(tiles) { tiles_json(tiles) } else { "null" },
+        if row.scale is .Some(s) {
+            object("stops position current", [list_json([quoted(stop) for stop in s.stops]), "${s.position}", quoted(s.current)])
+        } else { "null" },
+        if row.detail.is_empty() { "" } else { quoted(row.detail) },
+        if row.names.is_empty() { "" } else {
+            list_json([object("id name built_in", ["${n.id}", quoted(n.name), "${n.built_in}"]) for n in row.names])
+        },
+    ])
+}

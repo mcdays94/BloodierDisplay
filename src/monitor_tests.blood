@@ -45,15 +45,21 @@ priv layer Desk(move caps: str, move moves: u64): LightIO needs { std.sys.Stdio,
 
 priv fn bytes_of(text: str) -> Vec<u8> { [text.byte(i) for i in 0..text.len()] }
 
+priv fn inputs_in(text: str) -> Option<Vec<u64>> { listed(vcp_part(bytes_of(text))?, INPUT_CODE) }
+
 test "the input list comes from the monitor, not from a similar number elsewhere" {
-    assert find_inputs(bytes_of(DELL)) == .Some([27u64, 15, 17])
+    assert inputs_in(DELL) == .Some([27u64, 15, 17])
     // 60 without names, and 60 inside another control's values.
-    assert find_inputs(bytes_of(PLAIN)) == .Some(Vec.new<u64>())
-    assert find_inputs(bytes_of("(vcp(101260(0f1112)62))")) == .Some([15u64, 17, 18])
-    assert find_inputs(bytes_of("(vcp(10 60(11 11 00 12)")) == .Some([17u64, 18])
+    assert inputs_in(PLAIN) == .Some(Vec.new<u64>())
+    assert inputs_in("(vcp(101260(0f1112)62))") == .Some([15u64, 17, 18])
+    assert inputs_in("(vcp(10 60(11 11 00 12))") == .Some([17u64, 18])
+    assert inputs_in("(vcp(10 12 6))") is .None && inputs_in("(vcp(10 14(60 11)))") is .None
     for text in ["", "vcp", "(type(LCD)model(X))", "(vcp(10 60(1B 0F 1", "(vcp(10 60(1B 0F 11 ", "(vcp(10 12 6"] {
-        assert find_inputs(bytes_of(text)) is .None
+        assert vcp_part(bytes_of(text)) is .None
     }
+    let part = vcp_part(bytes_of(DELL)) ?? ""
+    assert listed(part, 0x14) == .Some([5u64, 8, 11, 12]) && listed(part, 0x87) == .Some(Vec.new<u64>())
+    assert listed(part, 0x62) is .None && listed(part, 0x05) == .Some(Vec.new<u64>()) && listed(part, 0x0f) is .None
 }
 
 test "a capability piece needs its own offset, length and checksum" {
@@ -72,14 +78,15 @@ test "a capability piece needs its own offset, length and checksum" {
     assert !valid_reply(null) && !valid_reply(long) && !valid_reply([])
 }
 
-test "asking for inputs stops as soon as the list ends" {
+test "asking for controls stops as soon as the list ends" {
     provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 0) } {
-        assert ask_inputs(7) == .Some([27u64, 15, 17])
-        assert std.sys.Stdio.Capture.stderr_text()? == "ask 0\nask 32\nask 64\nask 96\n"
+        assert ask_controls(7).get()?.starts_with("02 04 05 08 10 12 14(05")
+        let log = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert log.contains("ask 128") && !log.contains("ask 160")
     }
-    // Text that ends early, and a monitor that never answers.
-    provide { std.sys.Stdio.Capture, Desk(move "(prot(monitor)type(lcd))", 0) } { assert ask_inputs(7).get()?.is_empty() }
-    provide { std.sys.Stdio.Capture, Desk(move "", 0) } { assert ask_inputs(7) is .None }
+    // Text without a list, and a monitor that never answers.
+    provide { std.sys.Stdio.Capture, Desk(move "(prot(monitor)type(lcd))", 0) } { assert ask_controls(7).get()?.is_empty() }
+    provide { std.sys.Stdio.Capture, Desk(move "", 0) } { assert ask_controls(7) is .None }
 }
 
 priv fn names(move codes: Vec<u64>) -> str { choice_names(input_choices(codes)) }
@@ -96,9 +103,9 @@ test "a command names an input by its word, port or number" {
     assert input_code("input 25") == .Some(25u64) // Shown for a value without a known name.
     assert input_code("dp") == .Some(15u64) && input_code("dp2") == .Some(16u64) && input_code("DisplayPort 2") == .Some(16u64)
     for text in ["", "0", "256", "usb", "hdmi3", "dpx", "input"] { assert input_code(text) is .None }
-    assert parse(["input", "4"]) == Command.Input { display: 4, wanted: .None, dry: false, json: false }
-    assert parse(["input", "4", "usb-c", "--dry-run"]) == Command.Input { display: 4, wanted: .Some(27), dry: true, json: false }
-    assert parse(["input", "4", "nowhere"]) == Command.Invalid && parse(["input", "4", "17", "--dry"]) == Command.Invalid
+    assert parse(["input", "4"]) == Command.Input { display: 4, wanted: "", dry: false, json: false }
+    assert parse(["input", "4", "usb-c", "--dry-run"]) == Command.Input { display: 4, wanted: "usb-c", dry: true, json: false }
+    assert parse(["input", "4", "--dry"]) == Command.Invalid && parse(["input", "4", "17", "--dry"]) == Command.Invalid
     assert parse(["contrast", "4", "50"]) is .Light { method: 4, wanted: .Some(50), .. }
     assert parse(["contrast", "4", "101"]) == Command.Invalid && parse(["input"]) == Command.Invalid
 }
@@ -111,12 +118,29 @@ test "a monitor without a list gets common inputs and keeps the one in use" {
     assert shown_input(known, 17) == "HDMI" && shown_input(unknown, 17) == "HDMI 1" && shown_input(known, 18) == "HDMI 2"
 }
 
+test "an input answers to the name you gave it" {
+    let state = input_state(17, [27, 15, 17])
+    state.choices[2].name = "Console"
+    assert chosen_input(state, "console") == 17 && chosen_input(state, "HDMI") == 17 && chosen_input(state, "usb-c") == 27
+    assert shown_input(state, 17) == "Console" && chosen_input(state, "nowhere") == 0
+    // A name can reuse the word for another port. The one you see wins.
+    state.choices[2].name = "USB-C 2"
+    state.choices[0].name = "HDMI"
+    assert chosen_input(state, "hdmi") == 27
+    let rows: Vec<Row> = []
+    input_names(mut rows, 4, state)
+    assert rows.len() == 4 && rows[1].title == "HDMI…" && row_identifier(rows[1]) == "bd.rename.4.27"
+    assert parse(["name", "4", "hdmi", "Console"]) == .Name { display: 4, code: 17, text: "Console" }
+    assert parse(["name", "4", "nowhere", "Console"]) == .Invalid
+}
+
 test "contrast has its own code and never touches brightness" {
     let panel = test_panel()
     provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 0) } {
         let level = read_method(panel, 4).get()?
         assert level.method == "contrast" && level.percent == 75
-        assert move_slider(7, 4, panel, 50) == 50
+        let old = 200u64
+        assert move_slider(7, 4, panel, 50, mut old) == 50
         assert choose_level(panel, Button { op: CONTRAST, display: 7, value: 50 }) == 50
         assert std.sys.Stdio.Capture.stderr_text()? == "set 18 0 50\n"
         // This monitor ignores other levels. That is an error, not a dimmer.
@@ -131,14 +155,14 @@ test "contrast has its own code and never touches brightness" {
 
 test "an input change tells a switch, a silent monitor and no signal apart" {
     provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 1) } {
-        assert read_input(7) == .Some(17u64)
-        assert set_input(7, 27) is .Done
+        assert read_code(7, INPUT_CODE) == .Some(17u64)
+        assert set_code(7, INPUT_CODE, 27) is .Done
         assert std.sys.Stdio.Capture.stderr_text()? == "set 96 0 27\n"
     }
-    provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 2) } { assert set_input(7, 27) is .Silent }
-    provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 3) } { assert set_input(7, 27) is .Refused }
+    provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 2) } { assert set_code(7, INPUT_CODE, 27) is .Silent }
+    provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 3) } { assert set_code(7, INPUT_CODE, 27) is .Refused }
     provide { std.sys.Stdio.Capture, Desk(DELL.clone(), 0) } {
-        assert set_input(7, 27) is .Stayed
+        assert set_code(7, INPUT_CODE, 27) is .Stayed
         assert std.sys.Stdio.Capture.stderr_text()? == "set 96 0 27\nset 96 0 27\nset 96 0 27\n"
     }
 }
@@ -163,7 +187,7 @@ test "monitor controls appear only for a monitor that answers over DDC" {
 
 test "the controls submenu names its slider, marks the input and explains silence" {
     let contrast = Brightness { method: "contrast", percent: 75 }
-    let rows = control_rows(4, "DELL P2725HE", .Some(contrast), .Some(input_state(17, [27, 15, 17])))
+    let rows = control_rows(4, "DELL P2725HE", [contrast], .Some(input_state(17, [27, 15, 17])))
     let ids = ""
     let ticked = ""
     for row in rows {
@@ -174,9 +198,16 @@ test "the controls submenu names its slider, marks the input and explains silenc
     assert ticked == " 75% HDMI" && rows[0].detail == "DELL P2725HE"
     provide { UI, DisplayAPI } { assert_builds(rows) }
 
-    let guess = control_rows(4, "", .None, .Some(input_state(17, [])))
+    let guess = control_rows(4, "", [], .Some(input_state(17, [])))
     assert guess[0].kind == "header" && has(guess, "Some may not exist")
-    let silent = control_rows(4, "", .None, .None)
+    let silent = control_rows(4, "", [], .None)
     assert silent.len() == 1 && silent[0].title == "No answer from this monitor"
     provide { UI, DisplayAPI } { assert_builds(guess); assert_builds(silent) }
+}
+
+test "text splits at a mark and nowhere else" {
+    assert pieces("", " ") == [""] && pieces("a", "") == ["a"] && pieces("a b", " ") == ["a", "b"]
+    assert pieces(" a  ", " ") == ["", "a", "", ""] && pieces("a%20b%2", "%20") == ["a", "b%2"]
+    assert pieces("⌃⌥⌘M · ação", " ") == ["⌃⌥⌘M", "·", "ação"] && pieces("%%20", "%20") == ["%", ""]
+    assert holds("YCbCr444FullRange", "444") && !holds("44", "444") && !holds("⌘", "·")
 }

@@ -1,0 +1,41 @@
+namespace bloodier
+
+test "text comes out as std.json writes it" {
+    for c in 1u64..128 {
+        let text = "a${std.bytes.to_str([c.to_u8()])?}b"
+        // Three have a short form as well. Both forms mean the same.
+        if c != 8 && c != 12 && c != 13 { assert quoted(text) == std.json.encode(text) }
+    }
+    assert quoted("\r") == "\"\\u000d\""
+    for text in ["", "\\", "\"\"", "Dell \"P2725HE\" · 1600 × 900", "ação 🩸\n\tend", "C:\\path"] { assert quoted(text) == std.json.encode(text) }
+}
+
+test "every list comes out as std.json writes it" {
+    let mode = Mode { id: 239, width: 1600, height: 900, pixel_width: 3200, pixel_height: 1800, millihertz: 99999, usable: true, hidpi: false }
+    let other = Mode { hidpi: true, id: 1, ..mode }
+    let modes: Vec<Mode> = [mode, other]
+    assert modes_json(modes) == std.json.encode(modes) && modes_json([]) == "[]"
+    assert object("current sizes", [mode_json(mode), modes_json([other])]) == std.json.encode(SizeList { current: mode, sizes: [other] })
+    let level = Brightness { method: "ddc", percent: 42, minimum: 10, raw_max: 80 }
+    assert level_json(level) == std.json.encode(level)
+    let display = Display { id: 5, name: "Dell \"left\"", main: false, built_in: true, active: true, mirrored: false, current: mode, x: -1600, y: 41, brightness: .Some(move level) }
+    let plain = Display { id: 1, name: "ä", main: true, built_in: false, active: false, mirrored: true, current: other }
+    let displays: Vec<Display> = [move display, move plain]
+    assert list_json([display_json(d) for d in displays]) == std.json.encode(displays)
+    let tiles: Vec<Tile> = [Tile { id: 1, x: 0, y: -900, width: 1512, height: 982, main: true, active: true, mirrored: false }]
+    assert tiles_json(tiles) == std.json.encode(tiles)
+    let slots: Vec<SavedMode> = [SavedMode { slot: 1, title: "Empty", occupied: false, mode: .None }, SavedMode { slot: 2, title: "1600 × 900", occupied: true, mode: .Some(mode) }]
+    assert slots_json(slots) == std.json.encode(slots)
+    let inputs = Inputs { current: 17, listed: true, choices: [InputChoice { code: 15, name: "DisplayPort" }, InputChoice { code: 17, name: "Mac \\ desk" }] }
+    assert inputs_json(inputs) == std.json.encode(inputs)
+}
+
+test "every menu row comes out as std.json writes it" {
+    let rows = compose(state_fixture([Tile { id: 1, x: 0, y: 0, width: 1512, height: 982, main: true, active: true, mirrored: false },
+                                      Tile { id: 5, x: 1512, y: 0, width: 1600, height: 900, main: false, active: true, mirrored: false }]))
+    rows.push(Row { depth: 2, title: "All", kind: "size", display: 5, mode: 7, selected: true, brightness: .Some(Brightness { method: "native", percent: 3 }),
+                    button: .Some(Button { op: 9, display: 5, value: 2 }), placement: .Some(Placement { display: 5, anchor: 1, side: 2, alignment: 3, shift: -80 }),
+                    layout: .Some([]), scale: .Some(Scale { stops: ["a", "b\"c"], position: 1, current: "b" }), detail: "More", names: [Named { id: 1, name: "Built-in", built_in: true }] })
+    assert rows.len() > 3
+    for row in rows { assert row_json(row) == std.json.encode(row) }
+}

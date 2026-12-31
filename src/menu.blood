@@ -15,8 +15,23 @@ priv struct Row {
     button: Option<Button> = .None,
     placement: Option<Placement> = .None,
     layout: Option<Vec<Tile>> = .None,
+    scale: Option<Scale> = .None,
     @std.Json(omit_empty) detail: str = "",
     @std.Json(omit_empty) names: Vec<Named> = [],
+}
+
+priv fn add_row(mut rows: Vec<Row>, depth: u64, move title: str, kind: str, display: u64, selected: bool) {
+    rows.push(Row { depth, title: move title, kind: kind.clone(), display, selected })
+}
+
+priv fn add_note(mut rows: Vec<Row>, depth: u64, move title: str, move detail: str) {
+    rows.push(Row { depth, title: move title, detail: move detail })
+}
+
+priv fn add_choice(mut rows: Vec<Row>, depth: u64, move title: str, action: Button, selected: bool) {
+    let row = button_row(depth, move title, action)
+    row.selected = selected
+    rows.push(move row)
 }
 
 priv fn separator_row(depth: u64) -> Row { Row { depth, title: "", kind: "separator" } }
@@ -51,9 +66,13 @@ priv fn blocked_row(d: Display) -> Row {
 
 priv fn add_display(mut rows: Vec<Row>, s: Screen) {
     let d = s.display.clone()
-    rows.push(Row { depth: 0, title: display_label(d), kind: "header", display: d.id })
+    add_row(mut rows, 0, display_label(d), "header", d.id, false)
     if d.active && d.current.width != 0 {
-        rows.push(Row { depth: 0, title: summary(d.current), display: d.id })
+        add_row(mut rows, 0, summary(d.current), "current", d.id, false)
+    }
+    if blocked_reason(d).is_empty() {
+        if size_row(s) is .Some(row) { rows.push(move row) }
+        if s.extra.state == .Offered { rows.push(button_row(0, "Add More Sizes…", Button { op: FINER, display: d.id, value: 1 })) }
     }
     if d.brightness is .Some(level) {
         rows.push(Row { depth: 0, title: light_title(level), display: d.id, detail: d.name.clone(),
@@ -70,14 +89,14 @@ priv fn add_display(mut rows: Vec<Row>, s: Screen) {
     let modes: Vec<Mode> = []
     let ambiguous = ambiguous_ids(s.modes)
     for m in s.modes {
-        if selectable(m) && !ambiguous.contains(m.id) { modes.push(m) }
+        if selectable(m) && !ambiguous.contains(m.id) && (same_size(m, d.current) || !added_size(s.extra, m)) { modes.push(m) }
     }
     if modes.is_empty() {
-        rows.push(Row { depth: 0, title: "No desktop modes available" })
+        add_note(mut rows, 0, "No desktop modes available", "")
         return
     }
 
-    rows.push(Row { depth: 0, title: "Resolution", kind: "group", display: d.id })
+    add_row(mut rows, 0, "Resolution", "group", d.id, false)
     let start: u64 = 0
     let current_start: u64 = 0
     let current_end: u64 = 0
@@ -93,7 +112,7 @@ priv fn add_display(mut rows: Vec<Row>, s: Screen) {
             current_end = end
         }
         if mixed && (start == 0 || modes[start - 1].hidpi != m.hidpi) {
-            rows.push(Row { depth: 1, title: if m.hidpi { "HiDPI" } else { "Standard" }, kind: "header" })
+            add_row(mut rows, 1, if m.hidpi { "HiDPI" } else { "Standard" }, "header", 0, false)
         }
         let label = resolution(m)
         if m.hidpi && (m.pixel_width != m.width * 2 || m.pixel_height != m.height * 2) {
@@ -103,14 +122,14 @@ priv fn add_display(mut rows: Vec<Row>, s: Screen) {
             label.push(" · ${frequency(m.millihertz)}")
             rows.push(choice(d, m, 1, move label))
         } else {
-            rows.push(Row { depth: 1, title: move label, kind: "group", display: d.id, selected: current })
+            add_row(mut rows, 1, move label, "group", d.id, current)
             add_rates(mut rows, d, modes, start, end, 2)
         }
         start = end
     }
 
     if current_end > current_start + 1 {
-        rows.push(Row { depth: 0, title: "Refresh Rate", kind: "group", display: d.id })
+        add_row(mut rows, 0, "Refresh Rate", "group", d.id, false)
         add_rates(mut rows, d, modes, current_start, current_end, 1)
     }
 }
@@ -148,7 +167,7 @@ priv fn named_positions(mut rows: Vec<Row>, tiles: [Tile], screen: Tile, names: 
             let last: Option<Tile> = .None
             for alignment in 0..3 {
                 let action = Placement { display: screen.id, anchor: base.id, side, alignment }
-                let destination = adjacent(screen, base, side, alignment)
+                let destination = adjacent(screen, base, action)
                 if destination == screen || last == .Some(destination) { continue }
                 last = .Some(destination)
                 if !place_in(tiles, action).is_some() { continue }
@@ -162,17 +181,17 @@ priv fn named_positions(mut rows: Vec<Row>, tiles: [Tile], screen: Tile, names: 
                 } else { "$label · ${choices[0].title}" }
                 options.push(placement_row(1, move caption, action))
             } else if !choices.is_empty() {
-                options.push(Row { depth: 1, title: move label, kind: "group", display: screen.id })
+                add_row(mut options, 1, move label, "group", screen.id, false)
                 for item in move choices { options.push(move item) }
             }
         }
     }
     if !options.is_empty() {
-        rows.push(Row { depth: 0, title: "Move Display", kind: "group", display: screen.id })
+        add_row(mut rows, 0, "Move Display", "group", screen.id, false)
         for item in move options { rows.push(move item) }
     }
 }
 
-priv fn menu_rows(software_only: bool) -> Vec<Row> needs { DisplayAPI, LightIO, UI, VirtualAPI } {
+priv fn menu_rows(software_only: bool) -> Vec<Row> needs { DisplayAPI, LightAPI, LightIO, UI, VirtualAPI } {
     compose(menu_state(software_only))
 }

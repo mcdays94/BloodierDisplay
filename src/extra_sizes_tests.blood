@@ -1,0 +1,141 @@
+namespace bloodier
+
+priv fn size(width: u64, height: u64) -> Size { Size { width, height } }
+
+priv fn offered(panel: Mode) -> Vec<Size> { finer_sizes(panel, []) }
+
+test "added sizes go down in even steps, in the panel's shape, and leave out what macOS has" {
+    let s = dell()
+    let sizes = finer_sizes(s.panel, s.modes)
+    assert sizes.len() == 58 && sizes[0] == size(1904, 1071) && sizes[1] == size(1888, 1062)
+    assert sizes[57] == size(912, 513)
+    for z in sizes { assert z.width % 16 == 0 && z.height * 16 == z.width * 9 && z != size(1600, 900) && z != size(960, 540) }
+}
+
+test "every panel gets a fair number of steps" {
+    let quad = offered(plain(1, 2560, 1440, 60))
+    assert quad.len() == 52 && quad[0] == size(2560, 1440) && quad[1] == size(2528, 1422) && quad[51] == size(928, 522)
+    let four = offered(plain(1, 3840, 2160, 60))
+    assert four.len() == 54 && four[1] == size(3792, 2133) && four[53] == size(1296, 729)
+    let wide = offered(plain(1, 3440, 1440, 100))
+    assert wide.len() == 48 && wide[1] == size(3392, 1420)
+    assert offered(plain(1, 1080, 1920, 60))[1] == size(1071, 1904)
+    assert offered(plain(1, 800, 600, 60)).is_empty() && offered(QUARTZ_NO_MODE).is_empty()
+    for panel in [plain(1, 5120, 2880, 60), plain(1, 6016, 3384, 60), plain(1, 7680, 4320, 60)] {
+        assert offered(panel).len() > 40 && offered(panel).len() <= 65
+        for z in offered(panel) { assert same_shape(Mode { width: z.width, height: z.height, ..panel }, panel) }
+    }
+}
+
+test "the file name and each entry match what macOS reads" {
+    assert override_name(0x10ac, 0x4336) == "DisplayVendorID-10ac/DisplayProductID-4336"
+    assert override_name(0x610, 0xa05e) == "DisplayVendorID-610/DisplayProductID-a05e"
+    assert hex(0) == "0" && hex(0xffffffff) == "ffffffff" && hex(0x1000) == "1000"
+    let entry = size_entry(size(976, 549))
+    assert entry == [0u8, 0, 7, 160, 0, 0, 4, 74, 0, 0, 0, 1]
+    assert entry_size(entry) == size(976, 549)
+    assert turn([size(976, 549)], true) == [size(549, 976)] && turn([size(976, 549)], false) == [size(976, 549)]
+}
+
+test "our file keeps macOS's own entries and marks only the ones added" {
+    provide { UI, DisplayAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let file = DisplayAPI.dict(DisplayAPI.dict_class())
+        let entries = DisplayAPI.array(DisplayAPI.array_class())
+        DisplayAPI.append(entries, UI.bytes(DisplayAPI.data_class(), size_entry(size(1600, 900)), 12))
+        DisplayAPI.set(file, entries, quartz_key(c"scale-resolutions"))
+        DisplayAPI.set(file, ns("Dell"), quartz_key(c"DisplayProductName"))
+        assert file_extra(file, false).state == .Foreign
+        let text = override_text(.Some(file), 0x10ac, 0x4336, [size(1904, 1071), size(976, 549)])
+        // Only base64 reaches the command that runs as root.
+        assert text.len() > 400
+        for i in 0..text.len() { assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=".contains(text[i..i + 1]) }
+        let extra = file_extra(file, false)
+        assert extra.state == .Added && extra.sizes == [size(1904, 1071), size(976, 549)]
+        assert file_extra(file, true).sizes == [size(1071, 1904), size(549, 976)]
+        assert quartz_count(quartz_get(file, c"scale-resolutions")) == 3
+        assert quartz_text(quartz_get(file, c"DisplayProductName")) == "Dell"
+        DisplayAPI.set(file, UI.number(DisplayAPI.number_class(), 90), quartz_key(c"BloodierDisplay"))
+        assert file_extra(file, false).sizes.len() == 3
+        DisplayAPI.set(file, ns("3"), quartz_key(c"BloodierDisplay"))
+        assert file_extra(file, false).state == .Foreign
+        assert !override_text(.None, 1, 2, [size(976, 549)]).is_empty()
+    }
+}
+
+test "the commands touch one file, never replace one and quote nothing" {
+    let add = add_command(0x10ac, 0x4336, "QUJD")
+    let file = "/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-10ac/DisplayProductID-4336"
+    assert add == "[ ! -e $file ] || exit 73; umask 022; /bin/mkdir -p /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-10ac && echo QUJD | /usr/bin/base64 -D > $file.new && /bin/mv $file.new $file"
+    let remove = remove_command(0x10ac, 0x4336)
+    assert remove.starts_with("/usr/bin/grep -q BloodierDisplay $file || exit 73; /bin/rm $file && ")
+    for text in [add, remove] { assert !text.contains("\"") && !text.contains("\\") && !text.contains("'") }
+}
+
+test "the menu offers more sizes under the slider and keeps added ones out of Resolution" {
+    let s = dell()
+    s.display.brightness = .Some(Brightness { method: "ddc", percent: 100 })
+    s.extra = Extra { state: .Offered, sizes: finer_sizes(s.panel, s.modes) }
+    let rows: Vec<Row> = []
+    add_display(mut rows, s)
+    assert [row.kind.clone() for row in rows[..5]] == ["header", "current", "size", "button", "brightness"]
+    assert rows[3].title == "Add More Sizes…" && row_identifier(rows[3]) == "bd.sizes.4.1"
+
+    s.modes.push(sharp(120, 1904, 1071, 100))
+    s.modes.push(sharp(121, 976, 549, 100))
+    s.modes.push(plain(122, 1904, 1071, 100))
+    s.extra = Extra { state: .Added, sizes: [size(1904, 1071), size(976, 549)] }
+    s.modes.sort_by { a, b => mode_order(a, b) }
+    rows.clear()
+    add_display(mut rows, s)
+    assert !has(rows, "Add More Sizes…") && !has(rows, "976 × 549 HiDPI · 100 Hz")
+    assert has(rows, "1904 × 1071 · 100 Hz") // Not ours: we never add a plain mode of this size.
+    assert rows[2].scale.clone().get()?.stops.len() == 8
+    // The size in use stays in both lists, with its other refresh rates.
+    s.display.current = sharp(121, 976, 549, 100)
+    s.modes.push(sharp(123, 976, 549, 60))
+    s.modes.sort_by { a, b => mode_order(a, b) }
+    rows.clear()
+    add_display(mut rows, s)
+    assert has(rows, "976 × 549 HiDPI") && has(rows, "Refresh Rate") && !has(rows, "1904 × 1071 HiDPI · 100 Hz")
+}
+
+test "a monitor with one sharp size still offers more, and the way back is in its options" {
+    let state = state_fixture(pair())
+    state.panels[0].screen.extra = Extra { state: .Offered, sizes: [size(976, 549)] }
+    state.panels[1].screen.extra = Extra { state: .Added, sizes: [size(976, 549)] }
+    let rows = compose(state)
+    let offers = [row.display for row in rows if row.title == "Add More Sizes…"]
+    let removes = [row.clone() for row in rows if row.title == "Remove Added Sizes…"]
+    assert offers == [state.tiles[0].id]
+    assert removes.len() == 1 && removes[0].depth == 1 && removes[0].display == state.tiles[1].id
+    assert row_identifier(removes[0]) == "bd.sizes.${state.tiles[1].id}.0"
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "a key press covers about a twelfth of many sizes and still reaches both ends" {
+    let stops = [sharp(i, 960 + 16 * i, 540 + 9 * i, 100) for i in 0..61u64]
+    assert size_step(stops, stops[60], LARGER) == .Some(stops[55])
+    assert size_step(stops, stops[3], LARGER) == .Some(stops[0])
+    assert size_step(stops, stops[0], LARGER) is .None && size_step(stops, stops[60], SMALLER) is .None
+    assert size_step(stops, stops[0], SMALLER) == .Some(stops[5])
+    assert size_step(stops, stops[58], SMALLER) == .Some(stops[60])
+}
+
+test "size takes add and remove" {
+    assert parse(["size", "4", "add"]) == Command.Size { display: 4, step: ADD_SIZES, wanted: .None, dry: false, json: false }
+    assert parse(["size", "4", "remove", "--dry-run"]) == Command.Size { display: 4, step: REMOVE_SIZES, wanted: .None, dry: true, json: false }
+    assert parse(["size", "4", "add", "--json"]) == Command.Invalid
+}
+
+test "only another screen that stays on allows a software reconnect" {
+    let tiles = pair()
+    let off: Vec<Twin> = [Twin { id: tiles[1].id.to_u32(), mode: QUARTZ_NO_MODE }]
+    assert stays_lit(tiles, off) && !stays_lit([tiles[1]], off) && !stays_lit([], off)
+    tiles[0].mirrored = true
+    assert !stays_lit(tiles, off)
+    tiles[0].mirrored = false
+    tiles[0].active = false
+    assert !stays_lit(tiles, off)
+}

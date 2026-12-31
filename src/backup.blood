@@ -1,0 +1,91 @@
+namespace bloodier
+
+// Every choice in one file, for a backup or another Mac. The file is an
+// ordinary property list of short texts.
+priv const BACKUP: u64 = 57 // 0 saves, 1 loads, 2 uses what a command has loaded.
+
+priv extern service FileAPI {
+    @objc("persistentDomainForName:") fn saved(defaults: QuartzRef, domain: QuartzRef) -> Option<QuartzRef>
+    @objc("writeToFile:atomically:") fn write(dict: QuartzRef, path: QuartzRef, whole: bool) -> bool
+    @objc("savePanel") fn save_panel(cls: QuartzRef) -> QuartzRef
+    @objc("openPanel") fn open_panel(cls: QuartzRef) -> QuartzRef
+    @objc("setNameFieldStringValue:") fn suggest(panel: QuartzRef, name: QuartzRef)
+    @objc("setMessage:") fn note(panel: QuartzRef, text: QuartzRef)
+    @objc("setPrompt:") fn prompt(panel: QuartzRef, text: QuartzRef)
+    @objc("URL") fn url(panel: QuartzRef) -> Option<QuartzRef>
+    @objc("path") fn path(url: QuartzRef) -> Option<QuartzRef>
+}
+
+// Leave out what only concerns this Mac today: a keyboard or a display it still
+// has to put right, and the welcome window.
+priv fn portable(key: str) -> bool { holds(key, ".v1") && key != REDIRECTED && key != UNPLUGGED && key != WELCOMED }
+
+priv fn portable_texts(dict: QuartzRef) -> QuartzRef needs { UI, DisplayAPI } {
+    let kept = DisplayAPI.dict(DisplayAPI.dict_class())
+    let keys = UI.keys(dict)
+    let text = DisplayAPI.string_class()
+    for i in 0..quartz_count(keys) {
+        let key = DisplayAPI.at(keys, i)
+        if !UI.is_kind(key, text) || !portable(quartz_text(key)) { continue }
+        let .Some(value) = DisplayAPI.get(dict, key) else { continue }
+        if UI.is_kind(value, text) && UI.length(value) <= 1024 { DisplayAPI.set(kept, value, key) }
+    }
+    kept
+}
+
+priv fn own_settings() -> QuartzRef needs { FileAPI, UI, DisplayAPI } {
+    let .Some(all) = FileAPI.saved(UI.defaults(UI.defaults_class()), quartz_key(APP_ID)) else { return DisplayAPI.dict(DisplayAPI.dict_class()) }
+    portable_texts(all)
+}
+
+priv fn save_settings(path: str) -> Outcome needs { FileAPI, UI, DisplayAPI } {
+    let all = own_settings()
+    let n = DisplayAPI.count(all)
+    if n == 0 { return refused("There are no settings to save yet.") }
+    if !FileAPI.write(all, ns(path), true) { return refused("Could not write $path.") }
+    Outcome { code: 0, message: "Saved $n settings in $path." }
+}
+
+// Replaces every choice, so one that is off in the file ends up off.
+priv fn load_settings(path: str) -> Outcome needs { FileAPI, UI, DisplayAPI } {
+    let .Some(dict) = UI.plist(DisplayAPI.dict_class(), ns(path)) else { return refused("Could not read settings from $path.") }
+    let wanted = portable_texts(dict)
+    let n = DisplayAPI.count(wanted)
+    if n == 0 { return refused("$path holds no BloodierDisplay settings.") }
+    let domain = quartz_key(APP_ID)
+    let old = UI.keys(own_settings())
+    for i in 0..quartz_count(old) { UI.write_pref(DisplayAPI.at(old, i), .None, domain) }
+    let keys = UI.keys(wanted)
+    for i in 0..quartz_count(keys) {
+        let key = DisplayAPI.at(keys, i)
+        UI.write_pref(key, DisplayAPI.get(wanted, key), domain)
+    }
+    if !UI.sync(domain) { return refused("macOS did not save the settings.") }
+    Outcome { code: 0, message: "Loaded $n settings." }
+}
+
+priv fn edit_backup(b: Button) needs { FileAPI, UI, DisplayAPI, VirtualAPI, LightAPI, KeyboardAPI, RuleAPI } {
+    if b.value > 1 { use_settings(); return }
+    let load = b.value == 1
+    let panel = if load { FileAPI.open_panel(QuartzRef { raw: UI.find(c"NSOpenPanel") }) } else { FileAPI.save_panel(QuartzRef { raw: UI.find(c"NSSavePanel") }) }
+    if load {
+        FileAPI.note(panel, ns("Choose saved settings. They replace the ones you have now."))
+        FileAPI.prompt(panel, ns("Replace Settings"))
+    } else { FileAPI.suggest(panel, ns("BloodierDisplay Settings.plist")) }
+    if run_visible(panel, .Some(panel)) != 1 { return }
+    let .Some(url) = FileAPI.url(panel) else { return }
+    let path = quartz_text(FileAPI.path(url) ?? QuartzRef {})
+    let result = if load { load_settings(path) } else { save_settings(path) }
+    report_change(b, result)
+    if load && result.code == 0 { use_settings() }
+}
+
+// As if the app had just opened with these settings.
+priv fn use_settings() needs { UI, DisplayAPI, VirtualAPI, LightAPI, KeyboardAPI, RuleAPI } {
+    stop_shortcuts()
+    stop_media()
+    refresh_media()
+    for key in [c"BDSeen", c"BDSet"] { DisplayAPI.remove(quartz_local(), quartz_key(key)) }
+    start_choices()
+    let _ = return_virtual(1)
+}

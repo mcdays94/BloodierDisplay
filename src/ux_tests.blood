@@ -22,7 +22,7 @@ priv fn panel_fixture(t: Tile, link: MirrorInfo, name: str) -> PanelState {
 
 priv fn state_fixture(tiles: [Tile]) -> MenuState {
     let labels = ["Studio Display", "LG HDR 4K", "Side"]
-    let state = MenuState { count: tiles.len().to_i64(), keys: [KeyState { id } for id in 1..=KEY_COUNT] }
+    let state = MenuState { count: tiles.len().to_i64(), keys: [KeyState { id } for id in KEY_IDS] }
     for i in 0..tiles.len() {
         let t = tiles[i]
         let link = MirrorInfo { display: t.id, source: 0, active: t.active, mirrored: t.mirrored, fixed: false }
@@ -41,7 +41,10 @@ priv fn trio() -> Vec<Tile> {
 }
 
 priv fn has(rows: Vec<Row>, title: str) -> bool {
-    for row in rows { if row.title == title { return true } }
+    for row in rows {
+        // App Options names each part of the menu once more.
+        if row.title == title && (row.button is .None || row_action(row).button.op != SECTION) { return true }
+    }
     false
 }
 
@@ -71,24 +74,51 @@ test "one display keeps every control and no multi-screen rows" {
                   "Software Dimming", "Keyboard Shortcuts", "App Options", "Quit BloodierDisplay"] { assert has(rows, title) }
     for title in ["Arrange Displays", "Identify Displays", "Identify This Display", "Make Main Display",
                   "Move Display", "Mirror Display", "Arrangement unavailable"] { assert !has(rows, title) }
-    // Name, mode, slider and four menus, then a line, shortcuts, options and Quit.
-    assert roots(rows) == 11
+    // Name, mode, slider and five menus, then a line, shortcuts, options and Quit.
+    assert roots(rows) == 12
     provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "hidden parts leave the menu with everything under them" {
+    let state = state_fixture(trio())
+    let all = compose(state)
+    for i in 0..SECTIONS {
+        state.hidden = 1 << i
+        let rows = compose(state)
+        assert rows[0].kind != "separator"
+        for row in rows { assert row.depth > 0 || row.kind == "label" || !row.title.starts_with(section(i)) }
+        for title in ["Tools", "App Options", "Show in Menu", "Quit BloodierDisplay", "Display Options"] { assert has(rows, title) }
+        let ticks = [row.selected for row in rows if row.button is .Some(b) && b.op == SECTION && b.value != ICON]
+        assert ticks.len() == SECTIONS && !ticks[i] && [t for t in ticks if t].len() == SECTIONS - 1
+        // This fixture has no monitor controls and no size slider.
+        assert (rows.len() < all.len()) == (i != 1 && i != 7)
+        provide { UI, DisplayAPI } { assert_builds(rows) }
+    }
+    state.hidden = (1 << SECTIONS) - 1
+    let rows = compose(state)
+    assert roots(rows) < roots(all) && has(rows, "Built-in Retina Display") == has(all, "Built-in Retina Display")
+    provide { UI, DisplayAPI } { assert_builds(rows) }
+}
+
+test "hiding brightness also hides the slider of a display that can only be dimmed in software" {
+    let rows: Vec<Row> = [button_row(0, knob_title(3), Button { op: LEVEL }), button_row(1, "Under it", Button { op: LEVEL }), button_row(0, "Size", Button { op: LEVEL })]
+    let left = trimmed(rows, 1 << 2)
+    assert left.len() == 1 && left[0].title == "Size"
 }
 
 test "three displays fold rare actions into each display's options" {
     let v = trio()
     let rows = compose(state_fixture(v))
-    // Map, identify, three blocks of seven, four lines, shortcuts, options and Quit.
-    assert roots(rows) == 30
-    assert rows[0].kind == "canvas" && rows[1].title == "Identify Displays"
+    // Map, three blocks of eight, four lines, tools, options and Quit.
+    assert roots(rows) == 32
+    assert rows[0].kind == "canvas" && has(rows, "Identify Displays")
     let owner = 0u64
     let moves = 0u64
     let mirrors = 0u64
     for row in rows {
         assert row.depth < 4
         if row.kind == "header" && row.depth == 0 { owner = row.display }
-        if row.kind == "group" && row.depth == 0 && row.title != "Keyboard Shortcuts" && row.title != "App Options" {
+        if row.kind == "group" && row.depth == 0 && row.title != "Tools" && row.title != "App Options" {
             assert row.display == owner
         }
         if row.placement is .Some(p) {
@@ -97,7 +127,7 @@ test "three displays fold rare actions into each display's options" {
         }
         if row.button is .Some(b) {
             if b.op == MIRROR { mirrors += 1; assert b.value == owner && row.depth == 2 }
-            else if b.op != SHORTCUT && b.op != LOGIN && b.op != RESET { assert b.display == owner }
+            else if b.op != SHORTCUT && b.op != RECORD && b.op != LOGIN && b.op != RESET && b.op != BACKUP && b.op != RULE && b.op != SECTION { assert b.display == owner }
         }
     }
     assert moves > 0 && mirrors == 6
@@ -132,7 +162,7 @@ test "a mirror explains what is missing and puts Stop Mirroring first" {
         let locked = compose(state)
         assert has(locked, if case == 0 { "Mirroring controls are off in a virtual machine" }
                            else { "macOS requires this mirror connection" })
-        for row in locked { if row.button is .Some(b) { assert b.op == SHORTCUT || b.op == LOGIN || b.op == RESET } }
+        for row in locked { if row.button is .Some(b) { assert b.op == SHORTCUT || b.op == RECORD || b.op == LOGIN || b.op == RESET || b.op == BACKUP || b.op == RULE || b.op == SECTION } }
         provide { UI, DisplayAPI } { assert_builds(locked) }
     }
 }
@@ -235,14 +265,17 @@ test "favourites list choices first and describe a missing timing" {
 
 test "shortcut menu shows each chord without changing its title" {
     let rows: Vec<Row> = []
-    shortcut_rows(mut rows, [KeyState { id: 1, choice: 1 }, KeyState { id: 2, choice: 1, conflict: true }, KeyState { id: 3 }], 0, "")
+    shortcut_rows(mut rows, [KeyState { id: 1, choice: 1 }, KeyState { id: 2, choice: 1, conflict: true }, KeyState { id: 3 }], 0, "", 5, 2)
     let groups = [row.clone() for row in rows if row.kind == "group" && row.depth == 1]
-    assert groups[0].title == "All Shortcuts"
-    assert groups[1].title == "Brightness Down" && groups[1].detail == "⌃⌥⌘−"
-    assert groups[2].title == "Brightness Up" && groups[2].detail.contains("Unavailable")
-    assert groups[3].title == "Favourite 1" && groups[3].detail == "Off"
+    assert groups[0].title == "Display to Control" && groups[0].detail == "Main Display"
+    assert groups[1].title == "Brightness Step" && groups[2].title == "All Shortcuts"
+    assert groups[3].title == "Brightness Down" && groups[3].detail == "⌃⌥⌘−"
+    assert groups[4].title == "Brightness Up" && groups[4].detail.contains("Unavailable")
+    assert groups[5].title == "Favourite 1" && groups[5].detail == "Off"
+    let aims = [row.selected for row in rows if row.button is .Some(b) && b.op == RULE && b.value / 100 == AIM]
+    assert aims == [false, false, true]
     for row in rows {
-        if row.button is .Some(b) { if b.value / 3 == 2 { assert !row.selected } }
+        if row.button is .Some(b) { if b.op == SHORTCUT && b.value / 3 == 2 { assert !row.selected } }
     }
     provide { UI, DisplayAPI } { assert_builds(rows) }
 }
@@ -275,12 +308,14 @@ test "added tools and display controls appear in their own places" {
     let state = state_fixture(pair())
     state.tools.push(Row { depth: 0, title: "Tool", kind: "group" })
     state.tools.push(button_row(1, "Tool choice", Button { op: SLEEP_RULE }))
+    state.tools.push(button_row(0, "Reconnect Side", Button { op: PLUG, value: 1 }))
     state.panels[1].controls.push(button_row(1, "Control", Button { op: 40, display: 2 }))
     let rows = compose(state)
     let parent = ""
     let owner = 0u64
     for row in rows {
-        if row.title == "Keyboard Shortcuts" { assert parent == "Tool" }
+        if row.title == "Keyboard Shortcuts" || row.title == "Tool" { assert parent == "Tools" && row.depth == 1 }
+        if row.title == "Reconnect Side" { assert row.depth == 0 }
         if row.title == "Control" { assert parent == "Display Options" && owner == 2 }
         if row.depth == 0 { parent = row.title.clone() }
         if row.depth == 0 && row.kind == "header" { owner = row.display }
@@ -387,10 +422,10 @@ test "the countdown updates only its own label and tolerates a finished alert" {
 test "only an unverified rollback offers to quit" {
     provide { std.sys.Stdio.Capture } {
         for failure in [3u64, 5, 6] {
-            provide { Recorder(false, failure) } { assert preview_stuck(switch_mode(fixture(), 12, false)) }
+            provide { Recorder(false, failure) } { assert preview_stuck(switch_mode(fixture(), 12, false, false)) }
         }
         for failure in [0u64, 1, 2, 4] {
-            provide { Recorder(true, failure) } { assert !preview_stuck(switch_mode(fixture(), 12, false)) }
+            provide { Recorder(true, failure) } { assert !preview_stuck(switch_mode(fixture(), 12, false, false)) }
         }
         let go = Placement { display: 2 }
         provide { DeskTest(false, 3) } { assert preview_stuck(arrange(pair(), go, false)) }

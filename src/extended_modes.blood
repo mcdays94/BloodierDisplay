@@ -1,17 +1,24 @@
 namespace bloodier
 
-// Apple Virtual omits valid HiDPI timings from CGDisplayCopyAllDisplayModes
-// until selected. Only supplement the public catalogue on this guest device.
-// Never infer a physical panel's desktop eligibility from a private record.
+// macOS omits valid HiDPI timings from CGDisplayCopyAllDisplayModes until one
+// is selected, both for external monitors and for an Apple Virtual display in a
+// guest. A built-in panel lists all of its own. Every write is read back, so a
+// record that macOS does not honour never stays.
 priv fn extended_count(d: u32) -> u64 needs { DisplayAPI } {
-    if DisplayAPI.vendor(d) != 0 || DisplayAPI.model(d) != 0 || quartz_machine() != 1 { return 0 }
+    let supported = match quartz_machine() {
+        0 => DisplayAPI.builtin(d) == 0 && !virtual_id(d),
+        1 => DisplayAPI.vendor(d) == 0 && DisplayAPI.model(d) == 0,
+        _ => false,
+    }
+    if !supported { return 0 }
     let count = 0i32
     if DisplayAPI.extra_count(d, mut count) != 0 || count <= 0 || count > 1024 { return 0 }
     count.to_u64()
 }
 
 // Check the versioned 212-byte record, both IDs, logical and backing
-// sizes, valid/safe flags and fixed-point rate before exposing a timing.
+// sizes, valid/safe flags and fixed-point rate before exposing a timing. The
+// record's whole rate drops the fraction, so 59.94 Hz appears there as 59.
 priv fn extended_timing(words: [u32], index: u64) -> Option<Mode> {
     if words.len() != 53 || words[46] != 212 || words[0].to_u64() != index ||
        words[0] != words[49] || words[1] != 0x00200001 || words[48] != 0x00200003 ||
@@ -20,7 +27,7 @@ priv fn extended_timing(words: [u32], index: u64) -> Option<Mode> {
     let height = words[3].to_u64()
     let rate = (words[47].to_u64() * 1000 + 32768) / 65536
     if width == 0 || height == 0 || words[50].to_u64() != 2 * width || words[51].to_u64() != 2 * height ||
-       rate == 0 || rate > 240000 || words[9].to_u64() * 1000 != rate { return .None }
+       rate == 0 || rate > 240000 || words[9] != words[47] / 65536 { return .None }
     .Some(Mode { id: index, width, height, pixel_width: width * 2, pixel_height: height * 2,
                  millihertz: rate, usable: true, hidpi: true })
 }
@@ -31,10 +38,12 @@ priv fn extra_at(d: u32, index: u64) -> Option<Mode> needs { DisplayAPI } {
     extended_timing(raw, index)
 }
 
-priv fn append_extra_modes(d: u32, seen: Map<u64, Mode>, mut modes: Vec<Mode>) needs { DisplayAPI } {
+priv fn append_extra_modes(d: u32, mut modes: Vec<Mode>) needs { DisplayAPI } {
     let count = extended_count(d)
     for i in 0..count {
-        if seen.lookup(i).is_some() { continue }
+        let known = false
+        for m in modes { if m.id == i { known = true } }
+        if known { continue }
         if extra_at(d, i) is .Some(m) { modes.push(m) }
     }
 }

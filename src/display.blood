@@ -17,13 +17,17 @@ pub struct Display {
 priv struct Screen {
     display: Display,
     modes: Vec<Mode>,
+    panel: Mode = QUARTZ_NO_MODE, // Fills the panel's own pixels.
+    extra: Extra = Extra {}, // Read only where a list or the slider's row needs it.
 }
 
-priv fn read_display(index: u64) -> Display needs { DisplayAPI } {
+priv fn read_display(index: u64) -> Display needs { UI, DisplayAPI } {
     let entry = quartz_entry(index)
     let state = quartz_read(entry, c"scan")
     let t = state.tile
     let name = quartz_text(quartz_get(entry, c"name"))
+    let own = own_name(t.id.to_u32())
+    if !own.is_empty() { name = move own }
     if name.is_empty() { name = "Display ${t.id}" }
     Display {
         id: t.id, name: move name, main: t.main, built_in: state.builtin,
@@ -31,28 +35,46 @@ priv fn read_display(index: u64) -> Display needs { DisplayAPI } {
     }
 }
 
-priv fn read_screen(index: u64) -> Screen needs { DisplayAPI } {
+priv fn read_screen(index: u64) -> Screen needs { UI, DisplayAPI } {
     let display = read_display(index)
     let entry = quartz_entry(index)
     let catalogue = quartz_modes(entry)
     defer DisplayAPI.remove(entry, quartz_key(c"modes"))
     let count = quartz_count(catalogue)
     let modes = Vec.with_capacity<Mode>(count)
-    let seen = Map.new<u64, Mode>()
+    let native = QUARTZ_NO_MODE
+    let largest = QUARTZ_NO_MODE
     for i in 0..count {
-        let m = quartz_describe(DisplayAPI.at(catalogue, i))
-        if seen.lookup(m.id) is .Some(previous) {
-            if previous == m { continue }
-        } else {
-            seen.insert(m.id, m)
-        }
+        let ref = DisplayAPI.at(catalogue, i)
+        let m = quartz_describe(ref)
+        // kDisplayModeNativeFlag. Some televisions leave it out.
+        if (DisplayAPI.mode_flags(ref) & 0x02000000) != 0 { native = more_pixels(native, m) }
+        if !m.hidpi { largest = more_pixels(largest, m) }
+        if modes.contains(m) { continue }
         modes.push(m)
     }
     if count > 0 && display.active && !display.mirrored {
-        append_extra_modes(display.id.to_u32(), seen, mut modes)
+        append_extra_modes(display.id.to_u32(), mut modes)
     }
-    modes.sort_by { a, b => mode_order(a, b) }
-    Screen { display: move display, modes: move modes }
+    sort_modes(mut modes)
+    Screen { display: move display, modes: move modes, panel: if native.width != 0 { native } else { largest } }
+}
+
+priv fn more_pixels(a: Mode, b: Mode) -> Mode {
+    if b.pixel_width * b.pixel_height > a.pixel_width * a.pixel_height { b } else { a }
+}
+
+// Lists are short and mostly in order. The general sort costs 4 KB of program.
+priv fn sort_modes(mut modes: Vec<Mode>) {
+    for i in 1..modes.len() {
+        let m = modes[i]
+        let at = i
+        while at > 0 && mode_order(modes[at - 1], m) == .Greater {
+            modes[at] = modes[at - 1]
+            at -= 1
+        }
+        modes[at] = m
+    }
 }
 
 priv fn mode_order(a: Mode, b: Mode) -> Ordering {
@@ -114,11 +136,10 @@ priv fn selectable(m: Mode) -> bool {
     m.usable && m.width > 0 && m.height > 0 && m.pixel_width > 0 && m.pixel_height > 0
 }
 
-priv fn ambiguous_ids(modes: Vec<Mode>) -> Set<u64> {
-    let seen = Set.new<u64>()
-    let duplicates = Set.new<u64>()
-    for mode in modes {
-        if !seen.insert(mode.id) { let _ = duplicates.insert(mode.id) }
+priv fn ambiguous_ids(modes: Vec<Mode>) -> Vec<u64> {
+    let duplicates: Vec<u64> = []
+    for i in 0..modes.len() {
+        for k in 0..i { if modes[k].id == modes[i].id { duplicates.push(modes[i].id); break } }
     }
     move duplicates
 }

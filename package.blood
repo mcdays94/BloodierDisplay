@@ -2,10 +2,15 @@ Package {
     name: "bloodier"
     entry: "bloodier.main"
     toolchain: "0.0.28"
-    caps: [.Env, .Stdio]
+    caps: [.Stdio]
     ffi: .Some { value: Ffi {
         symbols: [
-            "@indirect", "sysctlbyname", "CGGetOnlineDisplayList", "CGDisplayIsOnline", "CGDisplayIsActive",
+            "@indirect", "description", "NSJSONSerialization", "JSONObjectWithData:options:error:", "dataWithJSONObject:options:error:", "initWithData:encoding:", "NSTask", "NSPipe", "pipe", "fileHandleForReading", "readDataToEndOfFile", "setLaunchPath:", "setArguments:", "setStandardOutput:", "setStandardError:", "launch", "waitUntilExit", "terminationStatus", "displays", "displayId", "update", "currentMode", "availableModes", "setCurrentMode:", "width", "height", "refreshRate", "bitDepth", "colorMode", "hdrMode", "isVirtual", "sharedMgr", "displayWithID:", "canChangeOrientation", "orientation", "setOrientation:",
+            "hasHDRModes", "preferHDRModes", "setPreferHDRModes:", "presets", "activePreset", "setActivePreset:",
+            "presetName", "isValid", "ColorSyncIterateInstalledProfiles", "ColorSyncDeviceCopyDeviceInfo",
+            "ColorSyncDeviceSetCustomProfiles", "bloodier_profile", "maximumPotentialExtendedDynamicRangeColorComponentValue", "setWantsExtendedDynamicRangeContent:",
+            "allKeys", "CGColorSpaceCreateWithName", "CGColorCreate", "allValues", "sharedPicker", "setActive:", "addObserver:", "removeObserver:", "present", "contentRect", "pointPixelScale", "setWidth:", "setHeight:", "setShowsCursor:", "initWithFilter:configuration:delegate:", "addStreamOutput:type:sampleHandlerQueue:error:", "startCaptureWithCompletionHandler:", "stopCaptureWithCompletionHandler:", "updateConfiguration:completionHandler:", "addSublayer:", "setContents:", "contentsRect", "setContentsRect:", "removeFromSuperlayer", "setMovable:", "crosshairCursor", "setMinimumFrameInterval:", "CGDisplayRegisterReconfigurationCallback", "execv", "UTF8String", "bloodier_moved", "setActions:", "setBounds:", "setPosition:", "setValue:forKeyPath:", "numberWithDouble:", "setStyleMask:", "close", "_dispatch_main_q", "bloodier_picked", "bloodier_unpicked", "NSSliderCell", "NSBezierPath", "setCell:", "setMinValue:", "setMaxValue:", "minValue", "maxValue", "setDoubleValue:", "setAction:", "numberOfTickMarks", "controlView", "isEnabled", "bounds", "knobRectFlipped:", "bezierPathWithRoundedRect:xRadius:yRadius:", "fill", "set", "bloodier_bar", "bloodier_dots", "bloodier_levels", "malloc_zone_pressure_relief", "bloodier_follow", "bloodier_mac_light", "bloodier_rules", "bloodier_link", "bloodier_lit", "sharedAppleEventManager", "setEventHandler:andSelector:forEventClass:andEventID:", "removeEventHandlerForEventClass:andEventID:", "paramDescriptorForKeyword:", "mainBundle", "executablePath", "launchedTaskWithLaunchPath:arguments:", "processInfo", "arguments", "NSProcessInfo", "bloodier_ended", "bloodier_chosen", "bloodier_rested", "bloodier_failed", "bloodier_frame", "bloodier_stopped", "bloodier_checked", "bloodier_closing", "bloodier_resized", "performSelectorOnMainThread:withObject:waitUntilDone:",
+            "path", "NSNull", "null", "supported", "available", "enabled", "getBlueLightStatus:", "sysctlbyname", "CGGetDisplayTransferByTable", "CGSetDisplayTransferByTable", "pow", "CGGetOnlineDisplayList", "CGDisplayIsOnline", "CGDisplayIsActive",
             "IOPMAssertionCreateWithName", "IOPMAssertionRelease",
             "setName:", "setMaxPixelsWide:", "setMaxPixelsHigh:", "setVendorID:", "setProductID:",
             "setSerialNum:", "setSerialNumber:", "setSizeInMillimeters:", "setWhitePoint:",
@@ -13,8 +18,8 @@ Package {
             "initWithWidth:height:refreshRate:", "setHiDPI:", "setModes:", "applySettings:",
             "displayID", "setAccessoryView:", "stringValue", "instancesRespondToSelector:",
             "sectionHeaderWithTitle:", "setAccessibilityElement:", "setAccessibilityRole:",
-            "setAccessibilityIdentifier:", "bloodier_tick", "setSubtitle:", "bloodier_connected",
-            "CGMainDisplayID", "CGDisplayIsMain", "CGDisplayIsBuiltin", "CGDisplayIsInMirrorSet",
+            "setAccessibilityIdentifier:", "bloodier_tick", "setSubtitle:", "initWithString:", "setBadge:", "setVisible:", "persistentDomainForName:", "writeToFile:atomically:", "savePanel", "openPanel", "setNameFieldStringValue:", "setMessage:", "setPrompt:", "URL", "bloodier_connected",
+            "CGMainDisplayID", "CoreDisplay_DisplayCreateInfoDictionary", "CGDisplayIsMain", "CGDisplayIsBuiltin", "CGDisplayIsInMirrorSet",
             "CGDisplayIsAlwaysInMirrorSet", "CGDisplayMirrorsDisplay", "CGDisplayBounds",
             "CGDisplayVendorNumber", "CGDisplayModelNumber", "CGDisplaySerialNumber",
             "CGDisplayCreateUUIDFromDisplayID", "CFUUIDCreateString", "CFEqual", "CFRelease",
@@ -22,6 +27,12 @@ Package {
             "CGSGetNumberOfDisplayModes", "CGSGetDisplayModeDescriptionOfLength", "CGSConfigureDisplayMode",
             "CGDisplayModeGetIODisplayModeID", "CGDisplayModeGetWidth", "CGDisplayModeGetHeight",
             "CGDisplayModeGetPixelWidth", "CGDisplayModeGetPixelHeight",
+            "CGDisplayModeGetIOFlags", "setNumberOfTickMarks:", "setAllowsTickMarkValuesOnly:",
+            "setAccessibilityValueDescription:", "accessibilityIdentifier", "pressedMouseButtons",
+            "bloodier_size", "bloodier_rescue", "bloodier_sizes", "bloodier_places", "bloodier_room", "setTolerance:",
+            "CGSConfigureDisplayEnabled", "CGDisplayRotation", "doubleValue", "dictionaryWithContentsOfFile:",
+            "NSPropertyListSerialization", "dataWithPropertyList:format:options:error:",
+            "base64EncodedStringWithOptions:", "NSAppleScript", "initWithSource:", "executeAndReturnError:",
             "CGDisplayModeGetRefreshRate", "CGDisplayModeIsUsableForDesktopGUI",
             "CGBeginDisplayConfiguration", "CGConfigureDisplayWithDisplayMode",
             "CGConfigureDisplayOrigin", "CGConfigureDisplayMirrorOfDisplay",
@@ -31,7 +42,7 @@ Package {
             "objectAtIndex:", "NSMutableDictionary", "dictionary", "setObject:forKey:",
             "objectForKey:", "removeObjectForKey:", "NSData", "dataWithBytes:length:",
             "getBytes:length:", "NSNumber", "numberWithBool:", "unsignedIntValue", "NSScreen",
-            "screens", "deviceDescription", "localizedName", "dlopen", "dlsym", "dlclose",
+            "screens", "CGWindowListCopyWindowInfo", "frontmostApplication", "processIdentifier", "deviceDescription", "localizedName", "dlopen", "dlsym", "dlclose",
             "IOServiceMatching", "IOServiceGetMatchingServices", "IOIteratorNext",
             "IOIteratorIsValid", "IOObjectRelease", "IORegistryEntryCreateCFProperty", "usleep",
             "CFDataGetLength", "CFDataGetBytes", "CFDataCreate", "backlight_receive",
@@ -68,7 +79,7 @@ Package {
             "removeAllItems", "separatorItem", "addItem:", "setSubmenu:", "setTarget:", "setState:",
             "setEnabled:", "setView:", "numberOfItems", "itemAtIndex:", "submenu", "cancelTracking",
             "NSEvent", "modifierFlags", "mouseLocation", "locationInWindow",
-            "convertPoint:fromView:", "type", "keyCode", "window",
+            "convertPoint:fromView:", "type", "keyCode", "charactersByApplyingModifiers:", "bloodier_record", "window",
             "nextEventMatchingMask:untilDate:inMode:dequeue:", "NSView", "initWithFrame:",
             "addSubview:", "superview", "subviews", "setFrame:", "setAutoresizingMask:",
             "setAccessibilityLabel:", "displayIfNeeded", "setWantsLayer:", "layer",
@@ -76,7 +87,7 @@ Package {
             "colorWithAlphaComponent:", "controlAccentColor", "secondaryLabelColor", "whiteColor",
             "NSTextField", "labelWithString:", "setStringValue:", "setAlignment:", "setTextColor:",
             "setFont:", "sizeToFit", "NSFont", "monospacedDigitSystemFontOfSize:weight:",
-            "NSSlider", "sliderWithValue:minValue:maxValue:target:action:", "setContinuous:",
+            "NSSlider",
             "integerValue", "setIntegerValue:", "contentView", "visibleFrame", "bloodier_hotkey",
             "GetApplicationEventTarget", "InstallEventHandler", "RemoveEventHandler",
             "RegisterEventHotKey", "UnregisterEventHotKey", "GetEventParameter",
@@ -103,7 +114,7 @@ Package {
             "status", "registerAndReturnError:", "unregisterAndReturnError:", "openSystemSettingsLoginItems",
         ]
         macos: Link {
-            frameworks: ["AppKit", "CoreGraphics", "Foundation", "CoreFoundation", "IOKit", "ColorSync", "Carbon",
+            frameworks: ["AppKit", "CoreGraphics", "CoreDisplay", "Foundation", "CoreFoundation", "IOKit", "ColorSync", "Carbon",
                          "ServiceManagement"]
         }
     } }

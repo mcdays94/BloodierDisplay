@@ -2,6 +2,9 @@ BLOOD ?= blood
 # Lets Blood download the version package.blood pins. Set to 0 to refuse.
 export BLOOD_TOOLCHAIN_AUTO ?= 1
 export MACOSX_DEPLOYMENT_TARGET := 15.0
+# Crash messages without file names and line numbers. They took 79 KB.
+# For a message that names the line: make build SLIM=
+SLIM ?= --strip-blame
 APP := target/BloodierDisplay.app
 BIN := $(APP)/Contents/MacOS/bloodier
 ICON := $(APP)/Contents/Resources/Spill.icns
@@ -40,13 +43,14 @@ build: $(ICON)
 	mkdir -p $(APP)/Contents/MacOS
 	plutil -lint mac/Info.plist
 	cp mac/Info.plist $(APP)/Contents/Info.plist
-	$(BLOOD) build bloodier.main --release --opt=z --lto=full -o $(BIN)
+	$(BLOOD) build bloodier.main --release --opt=z --lto=full $(SLIM) -o $(BIN)
 	codesign --force --sign - $(APP)
 	@if ! test "$(BIN)" -ef target/bloodier; then ln -f "$(BIN)" target/bloodier; fi
 
 verify: check test build
 	codesign --verify --strict $(APP)
 	test "$$(plutil -extract CFBundleExecutable raw $(APP)/Contents/Info.plist)" = "$(notdir $(BIN))"
+	test "$$($(BIN) --version)" = "BloodierDisplay $$(plutil -extract CFBundleShortVersionString raw $(APP)/Contents/Info.plist)"
 	test "$$(plutil -extract CFBundleIconFile raw $(APP)/Contents/Info.plist)" = "$(notdir $(ICON))"
 	@set -e; dir=$$(mktemp -d); test -n "$$dir"; trap 'rm -rf "$$dir"' EXIT; \
 		iconutil -c iconset $(ICON) -o "$$dir/readback.iconset"; \

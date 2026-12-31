@@ -22,7 +22,7 @@ priv fn toast_level(track: f64, percent: u64) -> f64 {
 }
 
 priv fn toast_symbol(method: u64) -> str {
-    match method { 3 => "circle.lefthalf.filled", 4 => "circle.righthalf.filled", _ => "sun.max" }
+    match method { 3 => "circle.lefthalf.filled", 4 | 11 => "circle.righthalf.filled", 5 => "speaker.wave.2", 10 => "moon.fill", 0 | 1 | 2 => "sun.max", _ => "slider.horizontal.3" }
 }
 
 // A panel above the dimmer that ignores the pointer and never takes focus.
@@ -129,7 +129,7 @@ priv fn begin_motion(seconds: f64) needs { UI } {
 
 priv fn draw_toast(panel: QuartzRef, name: str, percent: u64, method: u64, moving: bool) needs { UI, DisplayAPI } {
     let parts = toast_parts(panel)
-    draw_icon(panel, toast_symbol(method), match method { 3 => "Software brightness", 4 => "Contrast", _ => "Brightness" })
+    draw_icon(panel, toast_symbol(method), knob_title(method))
     let track = DisplayAPI.at(parts, 1)
     let size = UI.bounds(track)
     let level = DisplayAPI.at(UI.children(track), 0)
@@ -151,7 +151,7 @@ priv fn message_panel(area: QuartzRect, symbol: str, title: str, detail: str) ->
     let .Some(panel) = glass_panel(frame, frame.height / 2.0) else { return .None }
     let tint = glass_tint(panel)
     notice_icon(tint)
-    draw_icon(panel, symbol, if symbol == PROBLEM { "Problem" } else { "Favourite" })
+    draw_icon(panel, symbol, if symbol == PROBLEM { "Problem" } else if symbol == SIZE_SYMBOL { "Size" } else { "Favourite" })
     let base = ((frame.height - high.height - low.height) / 2.0).round()
     UI.frame(heading, move rect(53.0, base + low.height, frame.width - 75.0, high.height))
     UI.shorten(heading, 4)
@@ -256,9 +256,8 @@ priv fn toast(display: u64, percent: u64, method: u64) -> bool needs { UI, Displ
         DisplayAPI.set(quartz_local(), panel, quartz_key(c"BDToast"))
         show_notice(panel)
     }
-    let name = quartz_text(DisplayAPI.name(screen) ?? QuartzRef {})
-    if name.is_empty() { name = "Display #$display" }
-    if method == 4 { name = "Contrast · $name" }
+    let name = screen_name(display)
+    if method > 3 { name = "${knob_title(method)} · $name" }
     draw_toast(panel, name, percent, method, moving)
     // Setting it through the animator also stops a fade in progress.
     begin_motion(0.0)
@@ -288,8 +287,7 @@ priv fn identify(display: u64, wait: bool) -> bool needs { UI, DisplayAPI } {
         let screen = DisplayAPI.at(screens, i)
         let id = screen_id(screen)
         if (display != 0 && id != display) || !platform_valid(id) { continue }
-        let name = quartz_text(DisplayAPI.name(screen) ?? QuartzRef {})
-        if number_panel(UI.visible(screen), id, name) is .Some(panel) { show_notice(panel) }
+        if number_panel(UI.visible(screen), id, screen_name(id)) is .Some(panel) { show_notice(panel) }
     }
     let shown = quartz_get(quartz_local(), c"BDNotices")
     if quartz_count(shown) == 0 { return false }

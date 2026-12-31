@@ -1,0 +1,60 @@
+namespace bloodier
+
+// Extra brightness. A panel with spare range opens it once something brighter
+// than white is on screen, so two points in a corner ask for it. The colour table
+// then lifts everything else. It holds encoded values, so 2 to the power 1 / 2.2
+// is twice the light.
+priv const BOOST: u64 = 17
+priv const BOOST_TOP: f64 = 1.3704
+
+priv fn can_boost(d: u32) -> bool needs { UI, DisplayAPI } {
+    let .Some(screen) = find_screen(d.to_u64()) else { return false }
+    UI.headroom(screen) > 2.1 // Up to 2 a panel has it only while turned down.
+}
+
+priv fn hide_glow(all: QuartzRef, key: QuartzRef) needs { UI, DisplayAPI } {
+    let .Some(panel) = DisplayAPI.get(all, key) else { return }
+    UI.hide(panel, .None)
+    DisplayAPI.remove(all, key)
+}
+
+priv fn glow(d: u32, on: bool) needs { UI, DisplayAPI } {
+    let all = quartz_get(quartz_local(), c"BDGlow")
+    if all.raw == 0 {
+        if !on { return }
+        all = DisplayAPI.dict(DisplayAPI.dict_class())
+        DisplayAPI.set(quartz_local(), all, quartz_key(c"BDGlow"))
+    }
+    let key = UI.number(DisplayAPI.number_class(), d.to_u64())
+    let place: Option<QuartzRef> = if on { find_screen(d.to_u64()) } else { .None }
+    let .Some(screen) = place else { hide_glow(all, key); return }
+    let area = UI.bounds(screen)
+    let corner = Point { x: area.x, y: area.y + area.height - 2.0 }
+    if DisplayAPI.get(all, key) is .Some(panel) { UI.origin(panel, corner); return }
+    let .Some(panel) = notice_panel(rect(corner.x, corner.y, 2.0, 2.0)) else { return }
+    let view = UI.content(panel)
+    UI.wants_layer(view, true)
+    let space = UI.colour_space(quartz_key(c"kCGColorSpaceExtendedLinearDisplayP3"))
+    if space == 0 { return }
+    defer DisplayAPI.release(QuartzRef { raw: space })
+    let bright = UI.colour(space, [4.0f64, 4.0, 4.0, 1.0])
+    if bright == 0 { return }
+    defer DisplayAPI.release(QuartzRef { raw: bright })
+    UI.fill(UI.layer_ref(view), bright)
+    UI.extended(UI.layer_ref(view), true)
+    UI.level(panel, 1000) // Covered points would close the range again.
+    UI.front(panel)
+    DisplayAPI.set(all, panel, key)
+    UI.later(controller(), UI.sel(c"macLight:"), .None, 0.0) // Ends the boost once the display is below 100%.
+}
+
+// AppKit moves the windows of a missing display to another one.
+priv fn drop_missing_glows(online: Vec<u32>) needs { UI, DisplayAPI } {
+    let all = quartz_get(quartz_local(), c"BDGlow")
+    if all.raw == 0 { return }
+    let keys = UI.keys(all)
+    for i in 0..DisplayAPI.count(keys) {
+        let key = DisplayAPI.at(keys, i)
+        if !online.contains(UI.uint(key).to_u32()) { hide_glow(all, key) }
+    }
+}

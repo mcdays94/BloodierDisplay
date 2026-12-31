@@ -1,0 +1,30 @@
+namespace bloodier
+
+test "a settings file leaves out what only concerns this Mac today" {
+    for key in ["together.v1", "size.v1.A1B2", "shortcut.v1.8", "virtual.keep.v1", "places.v1.A+B"] { assert portable(key) }
+    for key in [REDIRECTED, UNPLUGGED, WELCOMED, "NSWindow Frame", "", "AppleLanguages"] { assert !portable(key) }
+}
+
+test "a settings file holds only short texts under known names" {
+    provide { UI, DisplayAPI, FileAPI } {
+        let pool = DisplayAPI.new_pool(DisplayAPI.pool_class())
+        defer DisplayAPI.drain(pool)
+        let dict = DisplayAPI.dict(DisplayAPI.dict_class())
+        DisplayAPI.set(dict, ns("1"), ns("together.v1"))
+        DisplayAPI.set(dict, ns("no"), ns("other"))
+        DisplayAPI.set(dict, UI.number(DisplayAPI.number_class(), 7), ns("room.v1"))
+        let long = "0123456789"
+        for _ in 0..7 { long = "$long$long" }
+        DisplayAPI.set(dict, ns(long), ns("solo.v1"))
+        let kept = portable_texts(dict)
+        assert DisplayAPI.count(kept) == 1 && quartz_text(quartz_get(kept, c"together.v1")) == "1"
+        assert load_settings("/nowhere/at/all.plist").code == 1 && load_settings("/System/Library/CoreServices/SystemVersion.plist").code == 1
+    }
+}
+
+test "settings take one word and a file" {
+    assert parse(["settings", "save", "a.plist"]) == .Backup { path: "a.plist", load: false }
+    assert parse(["settings", "load", "a.plist"]) == .Backup { path: "a.plist", load: true }
+    assert parse(["settings", "save", ""]) == .Invalid && parse(["settings", "wipe", "a.plist"]) == .Invalid
+    assert display_places(["settings", "save", "dell"]).is_empty()
+}

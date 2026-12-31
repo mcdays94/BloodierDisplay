@@ -5,7 +5,7 @@ namespace bloodier
 // macOS asks for no permission. Unclaimed, F14 and F15 are macOS's own
 // brightness keys, which keeps the keys working after a crash.
 priv const MEDIA_KEYS: u64 = 8 // Follows the seven chords in shortcut.v1.
-priv const DIMMER_KEY: u64 = 8 // F14. KEY_COUNT + 1
+priv const DIMMER_KEY: u64 = 8 // F14.
 priv const BRIGHTER_KEY: u64 = 9 // F15.
 priv const REDIRECTED: str = "redirect.v1"
 priv const STILL: u64 = 100
@@ -123,12 +123,13 @@ priv fn macos_adjusts(d: u32) -> bool needs { LightAPI } {
     can != 0 && LightAPI.can_change(can, d)
 }
 
-// Leave the keys alone until a screen needs them.
-priv fn needs_keys() -> bool needs { LightAPI, DisplayAPI } {
+// Leave the keys alone until a screen needs them. An XDR screen does, because
+// macOS stops at 100%.
+priv fn needs_keys() -> bool needs { UI, LightAPI, DisplayAPI } {
     let screens = DisplayAPI.screens(DisplayAPI.screen_class())
     for i in 0..DisplayAPI.count(screens) {
         let d = screen_id(DisplayAPI.at(screens, i)).to_u32()
-        if d != 0 && LightAPI.active(d) != 0 && LightAPI.mirrored(d) == 0 && !virtual_id(d) && !macos_adjusts(d) {
+        if d != 0 && LightAPI.active(d) != 0 && LightAPI.mirrored(d) == 0 && !virtual_id(d) && (!macos_adjusts(d) || can_boost(d)) {
             return true
         }
     }
@@ -189,7 +190,7 @@ priv fn stop_holding() needs { UI, DisplayAPI } {
 
 // A hold stays with the display its press started on.
 priv fn press_key(id: u64) needs { UI, DisplayAPI } {
-    let display = pointer_display()
+    let display = aimed_display()
     if display == 0 { return }
     stop_holding()
     queue_step(display, id == BRIGHTER_KEY)
@@ -230,7 +231,7 @@ priv fn refresh_media() needs { UI, DisplayAPI, LightAPI, KeyboardAPI } {
     let local = quartz_local()
     if key_choice(MEDIA_KEYS) != 1 || !needs_keys() || screen_locked() { stop_media(); return }
     for id in DIMMER_KEY..=BRIGHTER_KEY {
-        if key_ref(id) == 0 { remember_key(id, reserve_key(id, 0)) }
+        if key_ref(id) == 0 { remember_key(id, reserve_key(id, key_code(id), 0)) }
     }
     let ready = key_ref(DIMMER_KEY) != 0 && key_ref(BRIGHTER_KEY) != 0
     if ready && setting(REDIRECTED).is_empty() { ready = store_setting(REDIRECTED, "1") }
@@ -332,8 +333,7 @@ priv fn media_rows(mut rows: Vec<Row>, state: u64, rival: str) {
     item.detail = match state {
         2 => "macOS keeps them until you connect an external display.",
         3 => "Unavailable, another app uses these keys.",
-        _ => if rival.is_empty() { "They adjust the display under the pointer." }
-             else { "$rival is also open and may answer them too." },
+        _ => if rival.is_empty() { "" } else { "$rival is also open and may answer them too." },
     }
     rows.push(move item)
     rows.push(separator_row(1))

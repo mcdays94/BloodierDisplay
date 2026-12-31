@@ -1,0 +1,67 @@
+namespace bloodier
+
+// macOS 27 draws its own sliders in live glass, which costs an app about
+// 200 MB while its menu is open. This cell draws the same bar and knob flat.
+// Dragging, keys, tick marks and VoiceOver still come from NSSlider.
+priv fn flat_slider(area: QuartzRect, value: f64, low: f64, high: f64, target: QuartzRef) -> QuartzRef needs { UI, DisplayAPI } {
+    let name = c"BloodierSliderCell"
+    let cls = UI.find(name)
+    if cls == 0 {
+        cls = UI.subclass(UI.cell_class(), name, 0)
+        if cls != 0 {
+            let _ = UI.method(cls, UI.sel(c"drawBarInside:flipped:"), UI.bar_fn().raw(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}B")
+            for part in [c"drawKnob", c"drawTickMarks"] { let _ = UI.method(cls, UI.sel(part), UI.dots_fn().raw(), c"v@:") }
+            UI.register(cls)
+        }
+    }
+    let slider = UI.auto(UI.init_view(UI.alloc(UI.slider_class()), area))
+    if cls != 0 { UI.set_cell(slider, UI.auto(UI.create(QuartzRef { raw: cls }))) }
+    UI.low(slider, low)
+    UI.high(slider, high)
+    UI.start(slider, value)
+    UI.target(slider, target)
+    UI.set_action(slider, UI.sel(c"adjustSlider:"))
+    slider
+}
+
+priv fn pill(area: QuartzRect, color: QuartzRef) needs { UI } {
+    let radius = std.num.min(area.width, area.height) / 2.0
+    UI.ink(color)
+    UI.paint(UI.pill(UI.path_class(), area, radius, radius))
+}
+
+@c_fn("bloodier_bar")
+pub fn draw_bar(cell: u64, _cmd: u64, _area: QuartzRect, flipped: u8) {
+    provide { UI } {
+        let me = QuartzRef { raw: cell }
+        let view = UI.owner(me)
+        let all = UI.space(view)
+        let knob = UI.knob(me, flipped != 0)
+        let y = knob.y + knob.height / 2.0
+        let middle = knob.x + knob.width / 2.0
+        let quiet = UI.secondary(UI.color_class())
+        let live = UI.is_enabled(me)
+        pill(rect(0.0, y - 3.0, all.width, 6.0), UI.alpha(quiet, 0.15))
+        pill(rect(0.0, y - 3.0, middle, 6.0), if live { UI.accent(UI.color_class()) } else { UI.alpha(quiet, 0.5) })
+        // One dot for each stop, under the bar. A brightness slider has one
+        // where the display's own 0% or 100% is. See UNDER and OVER.
+        let dots: Vec<f64> = []
+        let marks = UI.marks(view)
+        for i in 0..marks { dots.push(i.to_f64() / std.num.max(marks - 1, 1).to_f64()) }
+        let b = get_action(view).button
+        let low = UI.lowest(view)
+        let high = UI.highest(view)
+        for stop in [0.0f64, 100.0] { if b.op == LIGHT && stop > low && stop < high { dots.push((stop - low) / (high - low)) } }
+        for dot in dots {
+            let x = knob.width / 2.0 + (all.width - knob.width) * dot
+            pill(rect(x - 1.0, y + if flipped != 0 { 8.0 } else { -10.0 }, 2.0, 2.0), UI.alpha(quiet, 0.35))
+        }
+        // A soft edge keeps the knob visible on a light menu.
+        pill(rect(middle - 10.5, y - 8.5, 21.0, 17.0), UI.alpha(UI.black(UI.color_class()), 0.16))
+        pill(rect(middle - 10.0, y - 8.0, 20.0, 16.0), if live { UI.white(UI.color_class()) } else { quiet })
+    }
+}
+
+// The bar draws the knob and the dots too, in one pass.
+@c_fn("bloodier_dots")
+pub fn draw_dots(_cell: u64, _cmd: u64) {}

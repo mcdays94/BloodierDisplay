@@ -1,0 +1,27 @@
+namespace bloodier
+
+test "a recorded shortcut keeps its keys and its name" {
+    let text = "35 2304 ${chord_name(35, 0x900, "p")}"
+    let .Some(c) = read_chord(text) else { assert false; return }
+    assert c.code == 35 && c.held == 0x900 && c.name == "⌥⌘P"
+    for bad in ["", "35", "35 256 ⌘P", "200 2304 X", "x 2304 X", "35 2304 "] { assert read_chord(bad) is .None }
+}
+
+test "keys show the way a keyboard prints them" {
+    assert chord_name(123, 0x1000, "") == "⌃←" && chord_name(122, 0, "") == "F1" && chord_name(90, 0x200, "") == "⇧F20"
+    assert chord_name(49, 0x1b00, " ") == "⌃⌥⇧⌘Space"
+    assert carbon_keys(0x1e0000) == 0x1b00 && carbon_keys(0x100000) == 0x100 && carbon_keys(0x800000) == 0
+}
+
+test "a shortcut can't take over plain typing, Copy or screenshots" {
+    assert !safe_chord(8, 0x100) && !safe_chord(8, 0) && !safe_chord(8, 0x800)
+    assert !safe_chord(20, 0x300) && !safe_chord(21, 0x1300)
+    assert safe_chord(8, 0x300) && safe_chord(20, 0x900) && safe_chord(100, 0)
+}
+
+test "the menu shows recorded keys and offers to change them" {
+    let rows: Vec<Row> = []
+    shortcut_rows(mut rows, [KeyState { id: 1, choice: OWN_CHORD, own: "⌥⌘P" }, KeyState { id: 2 }], 0, "", 5, 0)
+    let titles = [row.title.clone() for row in rows if row.button is .Some(b) && b.op == RECORD]
+    assert titles.len() == 2 && titles[0] == "⌥⌘P · Change…" && titles[1] == "Record Other Keys…"
+}

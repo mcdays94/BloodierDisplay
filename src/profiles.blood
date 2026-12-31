@@ -1,0 +1,75 @@
+namespace bloodier
+
+// Colour profiles go through ColorSync, as in System Settings, so macOS keeps the
+// choice for this display. The value is the place in the list, and 0 is the
+// profile the display came with.
+priv const PROFILE: u64 = 50
+
+priv struct Profile { name: str, url: QuartzRef }
+
+@c_fn("bloodier_profile")
+pub fn found_profile(info: u64, list: u64) -> u8 {
+    provide { DisplayAPI } { DisplayAPI.append(QuartzRef { raw: list }, QuartzRef { raw: info }) }
+    1
+}
+
+priv fn colour_profiles() -> Vec<Profile> needs { PanelAPI, DisplayAPI } {
+    let list = DisplayAPI.array(DisplayAPI.array_class())
+    let _ = PanelAPI.each_profile(PanelAPI.profile_fn(), 0, list.raw, 0)
+    let found: Vec<Profile> = []
+    for i in 0..DisplayAPI.count(list) {
+        let info = DisplayAPI.at(list, i)
+        if quartz_text(quartz_get(info, c"com.apple.ColorSync.ProfileClass")) != "mntr" ||
+           quartz_text(quartz_get(info, c"com.apple.ColorSync.ProfileColorSpace")) != "RGB " { continue }
+        let url = quartz_get(info, c"com.apple.ColorSync.ProfileURL")
+        let name = quartz_text(quartz_get(info, c"com.apple.ColorSync.ProfileDescription"))
+        // Leave out copies, and the factory profiles of other monitors.
+        if url.raw == 0 || name.is_empty() || lists(quartz_text(PanelAPI.path(url)), "Displays", "/") { continue }
+        let known = false
+        for old in found { if old.name == name { known = true } }
+        if !known { found.push(Profile { name: move name, url }) }
+    }
+    move found
+}
+
+// The custom profile in use, if any.
+priv fn chosen_profile(uuid: QuartzRef) -> QuartzRef needs { PanelAPI, UI, DisplayAPI } {
+    let .Some(info) = PanelAPI.colour_device(quartz_key(c"mntr"), uuid) else { return QuartzRef {} }
+    let custom = quartz_get(UI.auto(info), c"CustomProfiles")
+    if custom.raw == 0 { return custom }
+    let urls = PanelAPI.values(custom)
+    if quartz_count(urls) == 0 { return QuartzRef {} }
+    DisplayAPI.at(urls, 0)
+}
+
+// Borrowed from the scan, so it lives as long as the open menu.
+priv fn colour_identity(display: u64) -> QuartzRef needs { DisplayAPI } { quartz_get(quartz_find(quartz_scan(), display), c"uuid") }
+
+priv fn profile_choices(display: u64) -> Vec<Preset> needs { PanelAPI, UI, DisplayAPI } {
+    let uuid = colour_identity(display)
+    if uuid.raw == 0 { return [] }
+    let chosen = chosen_profile(uuid)
+    let found: Vec<Preset> = [Preset { index: 0, name: "Factory Profile", active: chosen.raw == 0 }]
+    for profile in colour_profiles() {
+        found.push(Preset { index: found.len(), name: profile.name.clone(),
+                            active: chosen.raw != 0 && DisplayAPI.equal(chosen, profile.url) })
+    }
+    move found
+}
+
+priv fn use_profile(b: Button, dry: bool) -> Outcome needs { PanelAPI, UI, DisplayAPI } {
+    let uuid = colour_identity(b.display)
+    let profiles = colour_profiles()
+    if uuid.raw == 0 { return refused("macOS reports no unique identity for this display.") }
+    if b.value > profiles.len() { return refused("Choose a number from the display's own list.") }
+    let name = if b.value == 0 { "Factory Profile" } else { profiles[b.value - 1].name.clone() }
+    if dry { return Outcome { code: 0, message: "Preview only: $name" } }
+    let choice = DisplayAPI.dict(DisplayAPI.dict_class())
+    let url = if b.value == 0 { PanelAPI.null(PanelAPI.null_class()) } else { profiles[b.value - 1].url }
+    DisplayAPI.set(choice, url, quartz_key(c"DeviceDefaultProfileID"))
+    DisplayAPI.set(choice, quartz_key(c"kCFPreferencesCurrentUser"), quartz_key(c"ProfileUserScope"))
+    if !PanelAPI.set_profiles(quartz_key(c"mntr"), uuid, choice) { return refused("macOS did not accept this profile.") }
+    let now = chosen_profile(uuid)
+    if if b.value == 0 { now.raw != 0 } else { now.raw == 0 || !DisplayAPI.equal(now, url) } { return refused("macOS did not change the profile.") }
+    Outcome { code: 0, message: move name }
+}

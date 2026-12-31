@@ -43,6 +43,16 @@ priv fn controller_class() -> u64 needs { UI } {
        !bind(cls, c"holdKey:", UI.hold_fn().raw()) ||
        !bind(cls, c"checkKeys:", UI.keys_fn().raw()) ||
        !bind(cls, c"openApp:", UI.open_fn().raw()) ||
+       !bind(cls, c"restoreSizes:", UI.sizes_fn().raw()) ||
+       !bind(cls, c"showSize:", UI.size_fn().raw()) ||
+       !bind(cls, c"rescueScreens:", UI.rescue_fn().raw()) ||
+       !bind(cls, c"followLight:", UI.follow_fn().raw()) ||
+       !bind(cls, c"checkLevels:", UI.levels_fn().raw()) ||
+       !bind(cls, c"macLight:", UI.mac_light_fn().raw()) ||
+       !bind(cls, c"applyRules:", UI.rules_fn().raw()) ||
+       !bind(cls, c"checkPlaces:", UI.places_fn().raw()) ||
+       !bind(cls, c"checkRoom:", UI.room_fn().raw()) ||
+       !UI.method(cls, UI.sel(c"openLink:reply:"), UI.link_fn().raw(), c"v@:@@") ||
        !UI.method(cls, UI.sel(c"applicationShouldHandleReopen:hasVisibleWindows:"), UI.reopen_fn().raw(), c"B@:@B") ||
        !bind(cls, c"expire:", UI.timeout_fn().raw()) {
         UI.dispose(cls)
@@ -134,14 +144,16 @@ priv fn modal_timer(timer: QuartzRef) needs { UI } {
     UI.add_timer(main_loop, timer, global_string(UI.tracking_mode()))
 }
 
-priv fn visible_dialog(alert: QuartzRef) -> i64 needs { UI, DisplayAPI } {
+priv fn visible_dialog(alert: QuartzRef) -> i64 needs { UI, DisplayAPI } { run_visible(alert, UI.window(alert)) }
+
+priv fn run_visible(dialog: QuartzRef, window: Option<QuartzRef>) -> i64 needs { UI, DisplayAPI } {
     let target = controller()
     if target.raw == 0 { return -1 }
     UI.activate(app())
-    let present = UI.timer(UI.timer_class(), 0.05, target, UI.sel(c"presentPreview:"), UI.window(alert), false)
+    let present = UI.timer(UI.timer_class(), 0.05, target, UI.sel(c"presentPreview:"), window, false)
     modal_timer(present)
     defer UI.invalidate(present)
-    UI.modal(alert)
+    UI.modal(dialog)
 }
 
 // Changing Revert's key equivalent to Escape removes AppKit's Return default.
@@ -159,13 +171,13 @@ pub fn cancel_preview_key(_view: u64, _cmd: u64, raw: u64) -> u8 {
     }
 }
 
-priv fn countdown_view(label: QuartzRef) -> QuartzRef needs { UI } {
-    let name = c"BloodierCountdown"
+// Wraps an alert's label in a view that sees each key first.
+priv fn key_view(label: QuartzRef, name: std.ffi.CStr, press: u64) -> QuartzRef needs { UI } {
     let cls = UI.find(name)
     if cls == 0 {
         cls = UI.subclass(UI.view_class(), name, 0)
         if cls == 0 { return label }
-        if !UI.method(cls, UI.sel(c"performKeyEquivalent:"), UI.cancel_key_fn().raw(), c"B@:@") {
+        if !UI.method(cls, UI.sel(c"performKeyEquivalent:"), press, c"B@:@") {
             UI.dispose(cls)
             return label
         }
@@ -191,7 +203,9 @@ priv fn short_desktop() -> bool needs { DisplayAPI } {
 
 // Revert is the default even if the user presses Return. Only the second
 // button, before the deadline, promotes a preview to the login session.
-priv fn ask_keep(description: str) -> bool needs { UI, DisplayAPI } {
+priv fn ask_keep(description: str) -> bool needs { UI, DisplayAPI } { ask_to_keep(description, "Keep Until Logout") }
+
+priv fn ask_to_keep(description: str, keep: str) -> bool needs { UI, DisplayAPI } {
     let a = app()
     if quartz_get(quartz_local(), c"BDStatus").raw == 0 { UI.finish_launch(a) }
     let target = controller()
@@ -207,12 +221,12 @@ priv fn ask_keep(description: str) -> bool needs { UI, DisplayAPI } {
         UI.info(alert, ns("$prompt\n\nReverts automatically after 15 seconds."))
     }
     let _ = UI.add_button(alert, ns("Revert"))
-    let _ = UI.add_button(alert, ns("Keep Until Logout"))
+    let _ = UI.add_button(alert, ns(keep))
     let label = UI.label(UI.label_class(), ns(countdown(15.0)))
     UI.font(label, UI.digits(UI.font_class(), 12.0, 0.0))
     UI.color(label, UI.secondary(UI.color_class()))
     UI.fit(label)
-    UI.accessory(alert, countdown_view(label))
+    UI.accessory(alert, key_view(label, c"BloodierCountdown", UI.cancel_key_fn().raw()))
     let deadline = UI.date(UI.date_class(), 15.0)
     let local = quartz_local()
     DisplayAPI.set(local, label, quartz_key(c"BDCountdown"))
@@ -299,53 +313,77 @@ priv fn slider_view(target: QuartzRef, row: Row, level: Brightness) -> QuartzRef
     UI.resize(box, 2)
     let method = light_method(level)
     // Contrast shares its menu with ticked rows, which AppKit indents.
-    let left = if method == 4 { 9.0 } else { 0.0 }
+    let left = if method > 3 { 9.0 } else { 0.0 }
     let _ = label_at(box, row.title, rect(17.0 + left, 29.0, 146.0, 18.0))
-    let label = label_at(box, "${level.percent}%", rect(165.0, 29.0, 94.0, 18.0))
+    let now = full_level(row.display, method, level.percent)
+    let low = if method == 2 { -UNDER } else { level.minimum.to_i64() }
+    let spare = method < 4 && can_boost(row.display.to_u32())
+    let label = label_at(box, level_text(now), rect(165.0, 29.0, 94.0, 18.0))
     UI.align(label, 2) // NSTextAlignmentRight on arm64
     UI.resize(label, 1)
     UI.color(label, UI.secondary(UI.color_class()))
-    let slider = UI.slider(UI.slider_class(), level.percent.to_f64(), level.minimum.to_f64(),
-                           100.0, target, UI.sel(c"adjustSlider:"))
-    UI.frame(slider, move rect(15.0 + left, 5.0, 246.0 - left, 22.0))
+    let slider = flat_slider(rect(15.0 + left, 5.0, 246.0 - left, 22.0), now.to_f64(), low.to_f64(), if spare { (100 + OVER).to_f64() } else { 100.0 }, target)
     UI.resize(slider, 2)
-    UI.continuous(slider, method != 2 && method != 4)
     // Several screens can each have a Brightness slider. Name its screen.
     UI.accessibility(slider, ns(if row.detail.is_empty() { row.title.clone() } else { "${row.title}, ${row.detail}" }))
     UI.identifier(slider, ns(row_identifier(row)))
-    UI.tip(slider, ns(match method {
-        3 => "100% removes the dimming.",
-        2 | 4 => "Release to send the new level to the monitor.",
+    UI.tip(slider, ns(if spare { "Past 100% the screen uses the range it has to spare. That drains a battery faster." } else { match method {
+        3 | SHADE => "100% removes the dimming.",
+        2 => "Release to send the new level to the monitor. Below 0% the picture itself gets darker.",
+        4 | 5 | 6 | 7 | 8 | 9 => "Release to send the new level to the monitor.",
+        11 | 12 | 13 => "50% leaves the picture as it was.",
+        14 | 15 | 16 => "100% leaves the picture as it was.",
         _ => "Software Dimming is in Display Options, or hold Option when you open the menu.",
-    }))
+    } }))
     UI.associate(slider, UI.slider_fn().raw(), label.raw, 1)
     keep_action(slider, MenuAction { button: Button { op: LIGHT, display: row.display, value: method } })
+    if method < 3 { remember_slider(row.display, slider) }
     UI.append(box, slider)
     box
+}
+
+// The level that is in use afterwards, or None if the display refused.
+priv fn slide(p: Panel, method: u64, wanted: i64) -> Option<i64> needs { UI, DisplayAPI, LightAPI, LightIO } {
+    let uuid = platform_identity(p.id)
+    if method >= SHADE {
+        if uuid.is_empty() || set_picture(p.id, uuid, method, wanted.to_u64()) < 0 { return .None }
+        return .Some(wanted)
+    }
+    let old = 0u64
+    let now = move_slider(p.id, method, p, std.num.clamp(wanted, 0, 100).to_u64(), mut old)
+    if now < 0 || now > 100 { return .None }
+    if method < 4 { set_ends(p.id, method, old, wanted) }
+    .Some(full_level(p.id, method, now.to_u64()))
 }
 
 @c_fn("bloodier_slider")
 pub fn change_slider(_owner: u64, _cmd: u64, raw: u64) {
     provide { std.Unsafe } {
-        provide { UI, DisplayAPI, LightAPI, MacLights } {
+        provide { UI, DisplayAPI, LightAPI, MacLights, MacSlots } {
             let slider = QuartzRef { raw }
             let action = get_action(slider).button
+            if action.op == SIZE { pick_size(slider, action.display); return }
             let label = QuartzRef { raw: UI.associated(slider, UI.slider_fn().raw()) }
             let wanted = UI.value(slider)
-            if action.op != LIGHT || wanted < 0 || wanted > 100 || busy() { return }
+            if action.op != LIGHT || wanted < (if action.value == 2 { -UNDER } else { 0 }) || wanted > (if action.value < 4 { 100 + OVER } else { 100 }) || busy() { return }
+            // A monitor gets its new level when the knob is let go.
+            if knob_code(action.value) != 0 && (UI.buttons(UI.event_class()) & 1) != 0 {
+                UI.text(label, ns(level_text(wanted)))
+                return
+            }
             for i in 0..platform_count() {
                 let p = platform_panel(i)
                 if p.id != action.display { continue }
-                let actual = move_slider(p.id, action.value, p, wanted.to_u64())
-                if actual >= 0 && actual <= 100 {
-                    UI.set_value(slider, actual.to_i64())
-                    UI.text(label, ns("$actual%"))
+                if slide(p, action.value, wanted) is .Some(actual) {
+                    UI.set_value(slider, actual)
+                    UI.text(label, ns(level_text(actual)))
+                    if action.value < 3 { bring_along(p.id, std.num.clamp(actual, 0, 100).to_u64()) }
                     return
                 }
                 // Show the level still in use, not the one that failed.
                 if read_method(p, action.value) is .Some(level) {
                     if light_method(level) == action.value {
-                        UI.set_value(slider, level.percent.to_i64())
+                        UI.set_value(slider, full_level(p.id, action.value, level.percent))
                         UI.text(label, ns("Not changed"))
                         return
                     }
@@ -373,9 +411,17 @@ priv fn row_action(row: Row) -> MenuAction {
     MenuAction {}
 }
 
+// These submenus are read only when they open.
+priv fn lazy_menu(kind: str) -> u64 { match kind { "monitor" => CONTROLS, "picture" => PICTURE, "tones" => TONES, "screen" => SCREEN, "appearance" => APPEARANCE, _ => 0 } }
+
+priv fn lazy_rows(op: u64, display: u64) -> Vec<Row> needs { UI, DisplayAPI, LightAPI, LightIO, PanelAPI } {
+    match op { PICTURE => picture_rows(display), TONES => tone_rows(display), SCREEN => panel_rows(display), APPEARANCE => switch_rows(), _ => monitor_rows(display) }
+}
+
 priv fn build_menu(menu: QuartzRef, owner: QuartzRef, rows: Vec<Row>) needs { UI, DisplayAPI } {
     UI.clear(menu)
     let levels: [QuartzRef; 4] = [menu; 4]
+    let main = get_action(menu).button.op == 0
     for row in rows {
         if row.depth >= levels.len() { continue }
         let parent = levels[row.depth]
@@ -394,24 +440,30 @@ priv fn build_menu(menu: QuartzRef, owner: QuartzRef, rows: Vec<Row>) needs { UI
                   else if action.button.op != 0 { UI.sel(c"choose:") } else { 0 }
         let key = if quit { quartz_key(c"q") } else { quartz_key(c"") }
         let item = UI.init_item(UI.alloc(UI.item_class()), title, sel, key)
-        if row.selected { UI.state(item, 1) }
+        if row.selected && main && row.depth == 0 {
+            // A tick here would push every title out of line with the sliders.
+            UI.badge(item, UI.auto(UI.init_badge(UI.alloc(QuartzRef { raw: UI.find(c"NSMenuItemBadge") }), ns("On"))))
+        } else if row.selected { UI.state(item, 1) }
         let id = row_identifier(row)
         if !id.is_empty() { UI.identifier(item, ns(id)) }
-        if !row.detail.is_empty() && row.brightness is .None { UI.subtitle(item, ns(row.detail)) }
-        if (row.kind == "group" || row.kind == "monitor") && row.depth + 1 < levels.len() {
+        if !row.detail.is_empty() && row.brightness is .None && row.scale is .None { UI.subtitle(item, ns(row.detail)) }
+        let lazy = lazy_menu(row.kind)
+        if (row.kind == "group" || lazy != 0) && row.depth + 1 < levels.len() {
             let child = new_menu(title)
             levels[row.depth + 1] = child
             UI.submenu(item, child)
-            if row.kind == "monitor" {
+            if lazy != 0 {
                 // Stays empty until it opens. See update_menu.
                 UI.delegate(child, .Some(owner))
-                keep_action(child, MenuAction { button: Button { op: CONTROLS, display: row.display } })
+                keep_action(child, MenuAction { button: Button { op: lazy, display: row.display } })
             }
         } else if row.layout is .Some(tiles) {
             if canvas(tiles, row.names, menu) is .Some(view) { UI.view(item, view) }
             else { UI.enable(item, false) }
         } else if row.brightness is .Some(level) {
             UI.view(item, slider_view(owner, row, level))
+        } else if row.scale is .Some(scale) {
+            UI.view(item, size_view(owner, row, scale))
         } else if quit {
             // A nil target lets AppKit find the application via the responder chain.
             UI.enable(item, true)
@@ -448,33 +500,58 @@ pub fn select_action(_owner: u64, _cmd: u64, sender: u64) {
 }
 
 priv fn perform(action: MenuAction)
-    needs { UI, DisplayAPI, LightAPI, LightIO, VirtualAPI, Driver, LayoutDriver, MirrorDriver,
+    needs { FileAPI, UI, DisplayAPI, LightAPI, LightIO, VirtualAPI, PanelAPI, CaptureAPI, RuleAPI, Driver, LayoutDriver, MirrorDriver,
             KeyboardAPI, ShortcutIO, Slots } {
     let b = action.button
     if b.op == IDENTIFY { let _ = identify(b.display, false); return }
     if b.op == SHORTCUT { change_shortcut(b.value / 3, b.value % 3); return }
     if b.op == LOGIN { change_login(b.value == 1); return }
+    if b.op == RECORD { record_shortcut(b.value); return }
     if b.op == RESET { reset_settings(); return }
+    if b.op == BACKUP { edit_backup(b); return }
+    if b.op == SECTION { hide_section(b.value); return }
     if b.op == WELCOME { if b.value == 1 { quit_rival() } else { finish_welcome() }; return }
     if b.op == LEVEL || b.op == DIM || b.op == CONTRAST { set_level(b); return }
+    if b.op == LIGHT {
+        if platform_scan() <= 0 || !platform_valid(b.display) { return }
+        move_light(b.display, b.value > STILL, if b.value > STILL { b.value - STILL } else { STILL - b.value })
+        return
+    }
+    if b.op == RULE { edit_rule(b); return }
+    if b.op == RENAME { ask_name(b.display, b.value); return }
+    if b.op == PLUG && b.value == 1 { report_change(b, bring_back()); return }
     if b.op == INPUT { switch_input(b); return }
+    if b.op == TUNE { send_code(b); return }
+    if b.op == PICTURE || b.op == BLACKOUT { edit_picture(b); return }
+    if (b.op >= TURN && b.op <= PLUG) || b.op == PROFILE || b.op == SIGNAL { edit_panel(b); return }
+    if b.op == CAPTURE { edit_capture(b.value); return }
+    if b.op == NOTCH && find_display(b.display) is .Some(screen) {
+        let result = hide_notch(screen, b.value == 1, false)
+        if result.code == 0 { announce_size(b.display) } else { report_change(b, result) }
+        return
+    }
+    if b.op == APPEARANCE { report_change(b, write_switch(b.value / 2, b.value % 2 == 1)); return }
     if b.op == SLEEP_RULE { edit_sleep(b); return }
     if b.op == VIRTUAL_SCREEN { edit_virtual(b); return }
+    if b.op == FINER { edit_extra(b); return }
     let prompt = action_prompt(action, panel_names())
     if !prompt.is_empty() { DisplayAPI.set(quartz_local(), ns(prompt), quartz_key(c"BDPrompt")) }
     let result = if b.op == POSITION { arrange(desktop(), action.placement, false) }
         else if b.op == MIRROR { mirror_change(links(), b.value, b.display, false) }
         else if find_display(b.display) is .Some(screen) {
-            if b.op == SET_MODE { switch_mode(screen, b.value, false) }
+            if b.op == SET_MODE { switch_mode(screen, b.value, false, false) }
             else { favourite(screen, b, false) }
         } else { refused("The selected display is no longer available.") }
+    if result.code == 0 && (b.op == SET_MODE || b.op == USE) {
+        let _ = follow_size(platform_identity(b.display), live_mode(b.display))
+    }
     report_change(b, result)
 }
 
 @c_fn("bloodier_apply")
 pub fn apply_action(_owner: u64, _cmd: u64, sender: u64) {
     provide { std.Unsafe } {
-        provide { UI, DisplayAPI, VirtualAPI, LightAPI, MacLights, KeyboardAPI, Quartz, Desktop, MacMirrors, MacKeys, MacSlots } {
+        provide { FileAPI, UI, DisplayAPI, VirtualAPI, PanelAPI, CaptureAPI, RuleAPI, LightAPI, MacLights, KeyboardAPI, Quartz, Desktop, MacMirrors, MacKeys, MacSlots } {
             perform(get_action(QuartzRef { raw: sender }))
             if quartz_get(quartz_local(), c"BDConnecting").raw == 0 { finish_action() }
         }
@@ -484,11 +561,11 @@ pub fn apply_action(_owner: u64, _cmd: u64, sender: u64) {
 @c_fn("bloodier_update")
 pub fn update_menu(owner: u64, _cmd: u64, menu: u64) {
     provide { std.Unsafe } {
-        provide { UI, DisplayAPI, VirtualAPI, LightAPI, KeyboardAPI, MacLights } {
+        provide { UI, DisplayAPI, VirtualAPI, PanelAPI, LightAPI, KeyboardAPI, MacLights, MacSlots } {
             let root = QuartzRef { raw: menu }
             let part = get_action(root).button
-            if part.op == CONTROLS {
-                if !busy() { build_menu(root, QuartzRef { raw: owner }, monitor_rows(part.display)) }
+            if part.op != 0 {
+                if !busy() { build_menu(root, QuartzRef { raw: owner }, lazy_rows(part.op, part.display)) }
                 return
             }
             if busy() {
@@ -509,8 +586,10 @@ pub fn update_menu(owner: u64, _cmd: u64, menu: u64) {
             DisplayAPI.set(quartz_local(), root, quartz_key(c"BDTracking"))
             let live = quartz_get(quartz_local(), c"BDStatus").raw != 0
             if live { refresh_media() }
-            let software = live && (UI.flags(UI.event_class()) & 0x80000) != 0
+            // Option alone. The shortcut that opens the menu can hold it too.
+            let software = live && (UI.flags(UI.event_class()) & 0x1e0000) == 0x80000
             build_menu(root, QuartzRef { raw: owner }, menu_rows(software))
+            if live { follow_sizes(); check_levels() }
         }
     }
 }
@@ -518,7 +597,7 @@ pub fn update_menu(owner: u64, _cmd: u64, menu: u64) {
 @c_fn("bloodier_close")
 pub fn closed_menu(owner: u64, _cmd: u64, menu: u64) {
     provide { UI, DisplayAPI } {
-        if get_action(QuartzRef { raw: menu }).button.op == CONTROLS { return }
+        if get_action(QuartzRef { raw: menu }).button.op != 0 { return }
         DisplayAPI.remove(quartz_local(), quartz_key(c"BDTracking"))
         // AppKit still needs the selected item when menuDidClose: fires.
         UI.later(QuartzRef { raw: owner }, UI.sel(c"discardMenu:"), .Some(QuartzRef { raw: menu }), 0.0)
@@ -530,6 +609,8 @@ pub fn discard_menu(_owner: u64, _cmd: u64, menu: u64) {
     provide { UI, DisplayAPI } {
         if quartz_get(quartz_local(), c"BDTracking").raw == 0 {
             UI.clear(QuartzRef { raw: menu })
+            DisplayAPI.remove(quartz_local(), quartz_key(c"BDSliders"))
+            let _ = UI.relieve(0, 0) // Hand the closed menu's memory back to macOS.
             if !busy() { DisplayAPI.remove(quartz_local(), quartz_key(c"BDQuartz")) }
         }
     }
@@ -554,10 +635,19 @@ priv fn menu_outdated() -> bool needs { DisplayAPI } {
 @c_fn("bloodier_screens")
 pub fn changed_screens(_owner: u64, _cmd: u64, _notice: u64) {
     provide { std.Unsafe } {
-        provide { UI, LightAPI, DisplayAPI, MacLights } {
+        provide { UI, LightAPI, DisplayAPI, CaptureAPI, RuleAPI, MacLights } {
+            DisplayAPI.remove(quartz_local(), quartz_key(c"BDLevels"))
+            if stranded() { rescue_later(0.5) }
+            start_rules() // The lid may have been closed until now.
+            recheck_rules(1.0)
             platform_refresh_dimming()
+            refresh_looks()
+            refresh_view()
             refresh_sleep()
             recheck_keys(0.5)
+            drop_unplugged()
+            recheck_sizes(1.5)
+            recheck_places(2.5)
             // An open menu would offer IDs and positions that no longer exist.
             let menu = quartz_get(quartz_local(), c"BDTracking")
             if busy() || !menu_outdated() { return }
@@ -574,7 +664,9 @@ pub fn quitting(_owner: u64, _cmd: u64, _notice: u64) {
             stop_shortcuts()
             stop_media()
             platform_stop_dimming()
-            detach_virtual()
+            drop_looks()
+            let _ = replug()
+            detach_virtual(0)
             let _ = prevent_idle(.Some(false))
         }
     }
@@ -599,11 +691,26 @@ priv fn inspect_menu() -> u64 needs { UI, DisplayAPI } {
     total
 }
 
-priv fn run_app() -> u8 needs { UI, LightAPI, DisplayAPI, KeyboardAPI } {
+priv fn start_choices() needs { UI, LightAPI, DisplayAPI, RuleAPI } {
+    show_icon()
+    start_shortcuts()
+    refresh_sleep()
+    recheck_sizes(1.0)
+    start_rules()
+    recheck_rules(1.0)
+    recheck_places(2.5)
+    watch_room()
+    listen_links(rule_on(LINKS))
+}
+
+priv fn run_app() -> u8 needs { UI, LightAPI, DisplayAPI, KeyboardAPI, RuleAPI } {
+    // What setting up leaves behind would otherwise stay until the app quits.
+    let pool = LightAPI.pool()
     let a = app()
     let owner = controller()
     if owner.raw == 0 { return 1 }
     if !platform_prepare_dimming() { return 1 }
+    if !setting(UNPLUGGED).is_empty() { let _ = replug(); rescue_later(1.0) }
     UI.delegate(a, .Some(owner))
     let title = ns("BloodierDisplay")
     let menu = new_menu(title)
@@ -617,11 +724,16 @@ priv fn run_app() -> u8 needs { UI, LightAPI, DisplayAPI, KeyboardAPI } {
     } else { UI.title(button, ns("BD")) }
     UI.tip(button, title)
     UI.menu(item, menu)
-    start_shortcuts()
     start_media()
-    refresh_sleep()
+    start_choices()
+    if !setting(rule_key(KEPT)).is_empty() {
+        let sender = UI.auto(UI.create(UI.object_class()))
+        keep_action(sender, MenuAction { button: Button { op: VIRTUAL_SCREEN, value: RETURN } })
+        queue_action(sender)
+    }
     // macOS places the icon after launch. Wait, then say if it is hidden.
     if setting(WELCOMED).is_empty() { UI.later(owner, UI.sel(c"openApp:"), .None, 0.6) }
+    LightAPI.drain(pool)
     UI.run(a)
     0
 }

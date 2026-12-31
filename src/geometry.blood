@@ -27,8 +27,11 @@ pub struct Placement {
     display: u64,
     anchor: u64 = 0,
     side: u64 = 0,
-    alignment: u64 = 1, // start, centre, end
+    alignment: u64 = 1, // start, centre, end, or anywhere
+    shift: i64 = 0, // For anywhere: points from the start of the anchor's edge.
 }
+
+priv const FREE: u64 = 3
 
 priv fn layout_index(tiles: [Tile], display: u64) -> Option<u64> {
     for i in 0..tiles.len() {
@@ -89,14 +92,14 @@ priv fn offset(delta: i64, alignment: u64) -> i64 {
     match alignment { 0 => 0, 1 => delta / 2, _ => delta }
 }
 
-priv fn adjacent(subject: Tile, anchor: Tile, side: u64, alignment: u64) -> Tile {
+priv fn adjacent(subject: Tile, anchor: Tile, p: Placement) -> Tile {
     let t = subject
-    if side == LEFT || side == RIGHT {
-        t.x = if side == LEFT { anchor.x - t.width } else { anchor.x + anchor.width }
-        t.y = anchor.y + offset(anchor.height - t.height, alignment)
+    if p.side == LEFT || p.side == RIGHT {
+        t.x = if p.side == LEFT { anchor.x - t.width } else { anchor.x + anchor.width }
+        t.y = anchor.y + if p.alignment == FREE { p.shift } else { offset(anchor.height - t.height, p.alignment) }
     } else {
-        t.x = anchor.x + offset(anchor.width - t.width, alignment)
-        t.y = if side == ABOVE { anchor.y - t.height } else { anchor.y + anchor.height }
+        t.x = anchor.x + if p.alignment == FREE { p.shift } else { offset(anchor.width - t.width, p.alignment) }
+        t.y = if p.side == ABOVE { anchor.y - t.height } else { anchor.y + anchor.height }
     }
     t
 }
@@ -111,9 +114,9 @@ priv fn place_in(tiles: [Tile], action: Placement) -> Option<Vec<Tile>> {
         if action.anchor != 0 { return .None }
         for t in mut result { t.main = t.id == action.display }
     } else {
-        if action.side > BELOW || action.alignment > 2 || action.anchor == action.display { return .None }
+        if action.side > BELOW || action.alignment > FREE || action.anchor == action.display { return .None }
         let j = layout_index(tiles, action.anchor)?
-        result[i] = adjacent(tiles[i], tiles[j], action.side, action.alignment)
+        result[i] = adjacent(tiles[i], tiles[j], action)
     }
     let origin_x: i64 = 0
     let origin_y: i64 = 0
@@ -128,7 +131,12 @@ priv fn place_in(tiles: [Tile], action: Placement) -> Option<Vec<Tile>> {
     .Some(move result)
 }
 
-priv fn nearest(tiles: [Tile], display: u64, x: i64, y: i64, mut preview: [Tile]) -> Placement {
+// Along an edge a screen can stop anywhere, but an aligned place within the
+// snapping distance wins. Enough of the edge stays shared to find it with the
+// pointer.
+priv const SHARED: i64 = 60
+
+priv fn nearest(tiles: [Tile], display: u64, x: i64, y: i64, snap: i64, mut preview: [Tile]) -> Placement {
     let none = Placement { display: 0 }
     if tiles.len() != preview.len() || !valid_layout(tiles) ||
        x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647 { return none }
@@ -138,11 +146,15 @@ priv fn nearest(tiles: [Tile], display: u64, x: i64, y: i64, mut preview: [Tile]
     for base in tiles {
         if base.id == display { continue }
         for side in 1..=4 {
-            for alignment in 0..3 {
-                let t = adjacent(tiles[i], base, side, alignment)
-                let delta = (t.x - x).abs() + (t.y - y).abs()
+            let own = tiles[i]
+            let shift = if side == LEFT || side == RIGHT { std.num.clamp(y - base.y, SHARED - own.height, base.height - SHARED) }
+                        else { std.num.clamp(x - base.x, SHARED - own.width, base.width - SHARED) }
+            for alignment in 0..=FREE {
+                let free = alignment == FREE
+                let candidate = Placement { display, anchor: base.id, side, alignment, shift: if free { shift } else { 0 } }
+                let t = adjacent(own, base, candidate)
+                let delta = (t.x - x).abs() + (t.y - y).abs() + if free { snap } else { 0 }
                 if delta >= distance { continue }
-                let candidate = Placement { display, anchor: base.id, side, alignment }
                 let .Some(trial) = place_in(tiles, candidate) else { continue }
                 distance = delta
                 best = candidate

@@ -75,11 +75,11 @@ test "every version of the page fits its window without overlapping controls" {
 test "app options name the login state and keep Reset behind its own row" {
     for login in 0..4 {
         let rows: Vec<Row> = []
-        app_rows(mut rows, login.to_i64())
-        assert rows.len() == 3 && rows[1].selected == (login == 1) && rows[1].detail.contains("approval") == (login == 2)
+        app_rows(mut rows, login.to_i64(), 0)
+        assert rows.len() == 8 + SECTIONS && rows[SECTIONS + 7].title == "Version $VERSION" && rows[2].selected && rows[1].selected == (login == 1) && rows[1].detail.contains("approval") == (login == 2)
         let .Some(b) = rows[1].button else { assert false; return }
         assert b == Button { op: LOGIN, value: if login == 1 { 0 } else { 1 } }
-        assert row_identifier(rows[1]) == "bd.login" && row_identifier(rows[2]) == "bd.reset"
+        assert row_identifier(rows[1]) == "bd.login" && row_identifier(rows[2]) == "bd.show.8" && row_identifier(rows[4]) == "bd.show.0" && row_identifier(rows[SECTIONS + 6]) == "bd.reset"
         provide { UI, DisplayAPI } { assert_builds(rows) }
     }
 }

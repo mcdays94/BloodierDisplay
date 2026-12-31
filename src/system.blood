@@ -1,0 +1,88 @@
+namespace bloodier
+
+// Dark Mode, Night Shift, True Tone and the built-in display's automatic
+// brightness, the switches macOS spreads over several places. The value is twice
+// the switch's number, plus one to turn it on.
+priv const APPEARANCE: u64 = 49
+priv const DARK: u64 = 1
+priv const NIGHT: u64 = 2
+priv const TONE: u64 = 3
+priv const AUTO: u64 = 4
+
+priv fn switch_name(kind: u64) -> str { match kind { DARK => "dark-mode", NIGHT => "night-shift", TONE => "true-tone", _ => "auto-brightness" } }
+priv fn switch_title(kind: u64) -> str { match kind { DARK => "Dark Mode", NIGHT => "Night Shift", TONE => "True Tone", _ => "Automatic Brightness" } }
+
+priv fn switch_kind(name: str) -> u64 {
+    for kind in DARK..=AUTO { if switch_name(kind) == name { return kind } }
+    0
+}
+
+// Looks a private function up among the libraries AppKit already loaded.
+priv fn loaded(name: std.ffi.CStr) -> u64 needs { LightAPI } { LightAPI.symbol(0xfffffffffffffffe, name) }
+
+priv fn light_client(kind: u64) -> Option<QuartzRef> needs { UI, LightAPI } {
+    let name = if kind == NIGHT { c"CBBlueLightClient" } else { c"CBTrueToneClient" }
+    if UI.find(name) == 0 { let _ = LightAPI.open(c"/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", 1) }
+    let cls = UI.find(name)
+    if cls == 0 { return .None }
+    .Some(UI.auto(UI.create(QuartzRef { raw: cls })))
+}
+
+// macOS adjusts the built-in display to the room. This reads or sets it.
+priv fn automatic_light(wanted: Option<bool>) -> Option<bool> needs { PanelAPI, LightAPI } {
+    let ids: [u32; 64] = [0; 64]
+    let count = 0u32
+    if LightAPI.displays(64, mut ids[..], mut count) != 0 { return .None }
+    let lib = LightAPI.open(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", 5)
+    if lib == 0 { return .None }
+    defer { let _ = LightAPI.close(lib) }
+    let read = LightAPI.symbol(lib, c"DisplayServicesAmbientLightCompensationEnabled")
+    let write = LightAPI.symbol(lib, c"DisplayServicesEnableAmbientLightCompensation")
+    if read == 0 || write == 0 { return .None }
+    for d in ids[..count.to_u64()] {
+        if LightAPI.builtin(d) == 0 { continue }
+        if wanted is .Some(on) { let _ = PanelAPI.set_adapting(write, d, on) }
+        let now = 0u8
+        return if PanelAPI.adapting(read, d, mut now) == 0 { .Some(now != 0) } else { .None }
+    }
+    .None
+}
+
+// None when this Mac has no such switch.
+priv fn read_switch(kind: u64) -> Option<bool> needs { PanelAPI, UI, LightAPI } {
+    if kind == DARK {
+        let read = loaded(c"SLSGetAppearanceThemeLegacy")
+        return if read == 0 { .None } else { .Some(PanelAPI.dark(read)) }
+    }
+    if kind == AUTO { return automatic_light(.None) }
+    let .Some(client) = light_client(kind) else { return .None }
+    if kind == TONE { return if PanelAPI.supported(client) && PanelAPI.available(client) { .Some(PanelAPI.enabled(client)) } else { .None } }
+    let status = Vec.filled<u8>(64, 0) // Active, enabled, then the schedule.
+    if !PanelAPI.night_status(client, mut status[..]) { return .None }
+    .Some(status[1] != 0)
+}
+
+priv fn write_switch(kind: u64, on: bool) -> Outcome needs { PanelAPI, UI, LightAPI } {
+    let name = switch_title(kind)
+    if read_switch(kind) is .None { return refused("$name is not available on this Mac.") }
+    if kind == DARK {
+        let write = loaded(c"SLSSetAppearanceThemeLegacy")
+        if write != 0 { PanelAPI.set_dark(write, on) }
+    } else if kind == AUTO { let _ = automatic_light(.Some(on)) }
+    else if light_client(kind) is .Some(client) { let _ = PanelAPI.enable(client, on) }
+    for _ in 0..20 {
+        if read_switch(kind) == .Some(on) { return Outcome { code: 0, message: "$name ${if on { "on" } else { "off" }}" } }
+        pause(0.05)
+    }
+    refused("macOS did not change $name.")
+}
+
+priv fn switch_rows() -> Vec<Row> needs { PanelAPI, UI, LightAPI } {
+    let rows: Vec<Row> = []
+    for kind in DARK..=AUTO {
+        let .Some(on) = read_switch(kind) else { continue }
+        add_choice(mut rows, 0, switch_title(kind), Button { op: APPEARANCE, value: kind * 2 + if on { 0 } else { 1 } }, on)
+    }
+    if rows.is_empty() { add_note(mut rows, 0, "Unavailable", "") }
+    move rows
+}

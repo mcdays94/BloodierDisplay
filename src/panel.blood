@@ -1,0 +1,310 @@
+namespace bloodier
+
+// Rotation, reference presets and HDR use MonitorPanel, the framework behind
+// System Settings. It loads the first time this submenu opens.
+priv const SCREEN: u64 = 44 // Opens the submenu.
+priv const TURN: u64 = 45 // The value is in degrees.
+priv const PRESET: u64 = 46 // The value is the preset's place in the list.
+priv const HDR: u64 = 47 // 1 on, 0 off.
+priv const PLUG: u64 = 48 // 0 disconnects one display, 1 reconnects them all.
+priv const UNPLUGGED: str = "unplugged.v1"
+priv const NO_SUCH: i32 = 1001 // kCGErrorIllegalArgument
+
+priv extern service PanelAPI {
+    @objc("sharedMgr") fn manager(cls: QuartzRef) -> Option<QuartzRef>
+    @objc("displayWithID:") fn screen(manager: QuartzRef, id: i32) -> Option<QuartzRef>
+    @objc("canChangeOrientation") fn can_turn(screen: QuartzRef) -> bool
+    @objc("orientation") fn turned(screen: QuartzRef) -> i32
+    @objc("setOrientation:") fn turn(screen: QuartzRef, degrees: i32)
+    @objc("hasHDRModes") fn has_hdr(screen: QuartzRef) -> bool
+    @objc("preferHDRModes") fn hdr(screen: QuartzRef) -> bool
+    @objc("setPreferHDRModes:") fn set_hdr(screen: QuartzRef, on: bool)
+    @objc("presets") fn presets(screen: QuartzRef) -> Option<QuartzRef>
+    @objc("activePreset") fn preset(screen: QuartzRef) -> Option<QuartzRef>
+    @objc("setActivePreset:") fn set_preset(screen: QuartzRef, preset: QuartzRef)
+    @objc("presetName") fn preset_name(preset: QuartzRef) -> Option<QuartzRef>
+    @objc("isValid") fn valid(preset: QuartzRef) -> bool
+
+    fn each_profile(found: std.ffi.CFn<fn(u64, u64) -> u8>, seed: u64, list: u64, problem: u64) -> i32 = "ColorSyncIterateInstalledProfiles"
+    fn colour_device(kind: QuartzRef, id: QuartzRef) -> Option<QuartzRef> = "ColorSyncDeviceCopyDeviceInfo"
+    fn set_profiles(kind: QuartzRef, id: QuartzRef, profiles: QuartzRef) -> bool = "ColorSyncDeviceSetCustomProfiles"
+    @c_symbol("bloodier_profile") fn profile_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @objc("path") fn path(url: QuartzRef) -> QuartzRef
+    @objc("allValues") fn values(dict: QuartzRef) -> QuartzRef
+    @objc_class("NSNull") fn null_class() -> QuartzRef
+    @objc("null") fn null(cls: QuartzRef) -> QuartzRef
+
+    @objc("displays") fn cables(cls: QuartzRef) -> QuartzRef
+    @objc("displayId") fn cable_id(link: QuartzRef) -> u32
+    @objc("update") fn reread(link: QuartzRef)
+    @objc("currentMode") fn sent(link: QuartzRef) -> Option<QuartzRef>
+    @objc("availableModes") fn offered(link: QuartzRef) -> Option<QuartzRef>
+    @objc("setCurrentMode:") fn send(link: QuartzRef, mode: QuartzRef)
+    @objc("width") fn wide(mode: QuartzRef) -> u64
+    @objc("height") fn tall(mode: QuartzRef) -> u64
+    @objc("refreshRate") fn rate(mode: QuartzRef) -> f64
+    @objc("bitDepth") fn depth(mode: QuartzRef) -> u64
+    @objc("colorMode") fn coding(mode: QuartzRef) -> QuartzRef
+    @objc("hdrMode") fn light(mode: QuartzRef) -> QuartzRef
+    @objc("isVirtual") fn made_up(mode: QuartzRef) -> bool
+
+    @indirect fn dark(fp: u64) -> bool
+    @indirect fn set_dark(fp: u64, on: bool)
+    @indirect fn adapting(fp: u64, display: u32, mut on: u8) -> i32
+    @indirect fn set_adapting(fp: u64, display: u32, on: bool) -> i32
+    @objc("supported") fn supported(client: QuartzRef) -> bool
+    @objc("available") fn available(client: QuartzRef) -> bool
+    @objc("enabled") fn enabled(client: QuartzRef) -> bool
+    @objc("setEnabled:") fn enable(client: QuartzRef, on: bool) -> bool
+    @objc("getBlueLightStatus:") fn night_status(client: QuartzRef, @ptr mut status: [u8]) -> bool
+}
+
+priv struct Preset { index: u64, name: str, active: bool }
+
+priv fn panel_screen(display: u64) -> Option<QuartzRef> needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    if display == 0 || virtual_id(display.to_u32()) { return .None }
+    if UI.find(c"MPDisplayMgr") == 0 {
+        let _ = LightAPI.open(c"/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", 1)
+    }
+    let cls = UI.find(c"MPDisplayMgr")
+    if cls == 0 { return .None }
+    let .Some(manager) = PanelAPI.manager(QuartzRef { raw: cls }) else { return .None }
+    PanelAPI.screen(manager, display.to_i32())
+}
+
+// The list ends in empty custom slots. Leave those out but keep the places.
+priv fn preset_list(screen: QuartzRef) -> Vec<Preset> needs { PanelAPI, DisplayAPI } {
+    let found: Vec<Preset> = []
+    let all = PanelAPI.presets(screen) ?? QuartzRef {}
+    let active = PanelAPI.preset(screen) ?? QuartzRef {}
+    for index in 0..quartz_count(all) {
+        let item = DisplayAPI.at(all, index)
+        if !PanelAPI.valid(item) { continue }
+        found.push(Preset { index, name: quartz_text(PanelAPI.preset_name(item) ?? QuartzRef {}),
+                            active: active.raw != 0 && DisplayAPI.equal(item, active) })
+    }
+    move found
+}
+
+priv fn choice_rows(mut rows: Vec<Row>, title: str, op: u64, display: u64, choices: Vec<Preset>) {
+    if choices.len() < 2 { return }
+    add_row(mut rows, 0, title.clone(), "group", display, false)
+    for choice in choices {
+        add_choice(mut rows, 1, choice.name.clone(), Button { op, display, value: choice.index }, choice.active)
+    }
+}
+
+priv fn turn_title(degrees: u64) -> str { if degrees == 0 { "Standard" } else { "$degrees°" } }
+
+priv fn panel_rows(display: u64) -> Vec<Row> needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    let rows: Vec<Row> = []
+    if DisplayAPI.builtin(display.to_u32()) != 0 && find_display(display) is .Some(s) && notch_twin(s).is_some() {
+        let hidden = notch_hidden(s)
+        let item = button_row(0, "Hide the Notch", Button { op: NOTCH, display, value: if hidden { 0 } else { 1 } })
+        item.selected = hidden
+        item.detail = "The desktop then starts below it."
+        rows.push(move item)
+    }
+    if panel_screen(display) is .Some(screen) {
+        if PanelAPI.can_turn(screen) {
+            let now = PanelAPI.turned(screen).to_u64()
+            add_row(mut rows, 0, "Rotation", "group", display, now != 0)
+            for value in [0u64, 90, 180, 270] {
+                add_choice(mut rows, 1, turn_title(value), Button { op: TURN, display, value }, now == value)
+            }
+        }
+        choice_rows(mut rows, "Reference Preset", PRESET, display, preset_list(screen))
+        if PanelAPI.has_hdr(screen) {
+            let on = PanelAPI.hdr(screen)
+            add_choice(mut rows, 0, "High Dynamic Range", Button { op: HDR, display, value: if on { 0 } else { 1 } }, on)
+        }
+    }
+    choice_rows(mut rows, "Colour Mode", SIGNAL, display, signal_choices(display))
+    choice_rows(mut rows, "Colour Profile", PROFILE, display, profile_choices(display))
+    if !rows.is_empty() { rows.push(separator_row(0)) }
+    rows.push(button_row(0, "Rename…", Button { op: RENAME, display }))
+    if virtual_id(display.to_u32()) || lit_elsewhere(display.to_u32()) {
+        rows.push(button_row(0, "Disconnect This Display", Button { op: PLUG, display }))
+    }
+    move rows
+}
+
+// Once a dialog was open, macOS reports the new rotation through the run loop.
+priv fn turn_to(screen: QuartzRef, display: u64, degrees: u64) -> bool needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    PanelAPI.turn(screen, degrees.to_i32())
+    for _ in 0..40 {
+        if DisplayAPI.rotation(display.to_u32()).round().to_u64() == degrees { return true }
+        pause(0.05)
+    }
+    false
+}
+
+priv fn turn_screen(screen: QuartzRef, b: Button, dry: bool) -> Outcome needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    if b.value > 270 || b.value % 90 != 0 || !PanelAPI.can_turn(screen) { return refused("This display cannot be rotated.") }
+    let old = PanelAPI.turned(screen).to_u64()
+    let message = "Rotation: ${turn_title(old)} → ${turn_title(b.value)}"
+    if old == b.value { return Outcome { code: 0, message: "Rotation: ${turn_title(old)}" } }
+    if dry { return Outcome { code: 0, message: "Preview only: $message" } }
+    let done = turn_to(screen, b.display, b.value)
+    if done && ask_to_keep("Turn ${screen_name(b.display)} to ${turn_title(b.value)}.", "Keep") { return Outcome { code: 0, message: move message } }
+    if !turn_to(screen, b.display, old) { return refused("Could not turn the display back. Use Displays in System Settings.") }
+    if !done { return refused("macOS did not rotate this display.") }
+    Outcome { code: 3, message: "Turned back to ${turn_title(old)}." }
+}
+
+priv fn change_panel(b: Button, dry: bool) -> Outcome needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    if b.op == PLUG { return if b.value == 0 { unplug(b.display) } else { replug() } }
+    if !platform_valid(b.display) { return refused("Choose an active, unmirrored display.") }
+    if b.op == PROFILE { return use_profile(b, dry) }
+    if b.op == SIGNAL { return use_signal(b, dry) }
+    let .Some(screen) = panel_screen(b.display) else { return refused("macOS offers no such settings for this display.") }
+    if b.op == TURN { return turn_screen(screen, b, dry) }
+    if b.op == HDR {
+        let on = b.value == 1
+        if !PanelAPI.has_hdr(screen) { return refused("This display has no HDR mode on its current connection.") }
+        if !dry { PanelAPI.set_hdr(screen, on) }
+        let now = if dry { on } else { PanelAPI.hdr(screen) }
+        if now != on { return refused("macOS did not change HDR.") }
+        return Outcome { code: 0, message: "${if dry { "Preview only: " } else { "" }}HDR ${if on { "on" } else { "off" }}" }
+    }
+    for preset in preset_list(screen) {
+        if preset.index != b.value { continue }
+        if dry { return Outcome { code: 0, message: "Preview only: ${preset.name}" } }
+        let .Some(all) = PanelAPI.presets(screen) else { break }
+        PanelAPI.set_preset(screen, DisplayAPI.at(all, preset.index))
+        for now in preset_list(screen) { if now.active && now.index == b.value { return Outcome { code: 0, message: now.name.clone() } } }
+        return refused("macOS did not change the preset.")
+    }
+    refused("Choose a number from the display's own list.")
+}
+
+priv fn edit_panel(b: Button) needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    if quartz_scan().raw == 0 && platform_scan() < 0 { return }
+    report_change(b, change_panel(b, false))
+}
+
+// macOS leaves a display off when the app that switched it off crashes, so the
+// list of them is saved first and cleared once they are back.
+priv struct Away { id: u64, name: str, uuid: str = "", built_in: bool = false }
+
+priv fn unplugged() -> Vec<Away> needs { UI, DisplayAPI } {
+    let online = online_displays()
+    away_names(setting(UNPLUGGED), online, [uuid_text(d) for d in online])
+}
+
+// One line for each: ID, name, UUID and, for the built-in display, a fourth
+// field. Pulling the cable and plugging it back in can change the ID.
+priv fn away_names(text: str, online: Vec<u32>, here: Vec<str>) -> Vec<Away> {
+    let found: Vec<Away> = []
+    for entry in pieces(text, "\n") {
+        let parts = pieces(entry, "\t")
+        if parts.len() < 3 { continue }
+        let .Some(id) = number(parts[0]) else { continue }
+        if id == 0 || online.contains(id.to_u32()) || (!parts[2].is_empty() && here.contains(parts[2])) { continue }
+        found.push(Away { id, name: parts[1].clone(), uuid: parts[2].clone(), built_in: parts.len() > 3 })
+    }
+    move found
+}
+
+priv fn away_text(off: Vec<Away>) -> str {
+    joined(["${s.id}\t${s.name}\t${s.uuid}${if s.built_in { "\t1" } else { "" }}" for s in off], "\n")
+}
+
+priv fn keep_unplugged(off: Vec<Away>) -> bool needs { UI, DisplayAPI } { store_setting(UNPLUGGED, away_text(off)) }
+
+// The caller holds a fresh scan.
+priv fn about_to_leave(display: u64) -> Away needs { UI, DisplayAPI } {
+    Away { id: display, name: screen_name(display), uuid: platform_identity(display), built_in: DisplayAPI.builtin(display.to_u32()) != 0 }
+}
+
+priv fn unplug(display: u64) -> Outcome needs { UI, DisplayAPI } {
+    let d = display.to_u32()
+    if virtual_id(d) {
+        detach_virtual(DisplayAPI.serial(d).to_u64())
+        keep_virtual()
+        return Outcome { code: 0, message: "Disconnected a virtual screen" }
+    }
+    if !platform_valid(display) { return refused("Choose an active, unmirrored display.") }
+    if !lit_elsewhere(d) { return refused("No other display would stay visible.") }
+    let leaving = about_to_leave(display)
+    let name = leaving.name.clone()
+    let off = unplugged()
+    off.push(move leaving)
+    if !keep_unplugged(off) { return refused("Could not save a way to reconnect it.") }
+    if set_connected([d], false) != 0 {
+        let _ = keep_unplugged(unplugged())
+        return refused("macOS did not disconnect this display.")
+    }
+    Outcome { code: 0, message: "Disconnected $name" }
+}
+
+// macOS can accept the request and still ignore it, so look before forgetting.
+// One display that lost its cable makes it refuse the whole request, so ask for
+// each on its own and forget those it no longer knows. With no screen lit it can
+// say that about any display, and with the lid closed about the built-in one, so
+// those stay.
+priv fn replug() -> Outcome needs { UI, DisplayAPI, LightAPI } {
+    let lost: Vec<u64> = []
+    let dark = stranded()
+    for screen in unplugged() { if set_connected([screen.id.to_u32()], true) == NO_SUCH && !dark && !screen.built_in { lost.push(screen.id) } }
+    let off = unplugged()
+    for _ in 0..40 {
+        if off.len() <= lost.len() { break }
+        pause(0.05)
+        off = unplugged()
+    }
+    let _ = keep_unplugged([screen.clone() for screen in off if !lost.contains(screen.id)])
+    if off.is_empty() { Outcome { code: 0, message: "Every display is connected." } }
+    else if off[0].built_in { refused("Open the lid of your Mac, then try again.") }
+    else { refused("macOS did not reconnect a display. Unplug its cable and plug it in again.") }
+}
+
+// A screen that exists only in memory. Other apps make them too, and so does
+// macOS when no display is left. That one's vendor and model spell "unkn" and
+// "virt". The mark below was only seen on macOS 27.
+priv fn unseen(d: u32) -> bool needs { DisplayAPI } {
+    if virtual_id(d) || (DisplayAPI.vendor(d) == 0x756e6b6e && DisplayAPI.model(d) == 0x76697274) { return true }
+    let .Some(about) = DisplayAPI.about(d) else { return false }
+    defer DisplayAPI.release(about)
+    let mark = quartz_get(about, c"kCGDisplayIsVirtualDevice")
+    mark.raw != 0 && DisplayAPI.uint(mark) != 0
+}
+
+// The last visible display can be pulled out while another is switched off.
+priv fn stranded() -> bool needs { UI, DisplayAPI } {
+    if setting(UNPLUGGED).is_empty() || quartz_online() < 0 { return false }
+    for d in online_displays() { if !unseen(d) { return false } }
+    true
+}
+
+// A dialog on the display that is gone must not hold this up, so the timer runs in
+// every mode.
+priv fn rescue_later(delay: f64) needs { UI, DisplayAPI } {
+    let old = quartz_get(quartz_local(), c"BDRescue")
+    if old.raw != 0 { UI.invalidate(old) }
+    let timer = UI.timer(UI.timer_class(), delay, controller(), UI.sel(c"rescueScreens:"), .None, false)
+    UI.add_timer(UI.run_loop(UI.loop_class()), timer, global_string(UI.every_mode()))
+    DisplayAPI.set(quartz_local(), timer, quartz_key(c"BDRescue"))
+}
+
+@c_fn("bloodier_rescue")
+pub fn rescue_screens(_owner: u64, _cmd: u64, _sender: u64) {
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI } {
+            // Waiting for a display can lead here again.
+            let local = quartz_local()
+            if quartz_get(local, c"BDRescuing").raw != 0 || !stranded() { return }
+            DisplayAPI.set(local, DisplayAPI.boolean(DisplayAPI.number_class(), true), quartz_key(c"BDRescuing"))
+            let _ = replug()
+            DisplayAPI.remove(local, quartz_key(c"BDRescuing"))
+            rescue_later(1.0)
+        }
+    }
+}
+
+priv fn plug_rows(mut rows: Vec<Row>) needs { UI, DisplayAPI } {
+    let off = unplugged()
+    if off.is_empty() { return }
+    let title = if off.len() == 1 { "Reconnect ${off[0].name}" } else { "Reconnect ${off.len()} Displays" }
+    rows.push(button_row(0, move title, Button { op: PLUG, value: 1 }))
+}

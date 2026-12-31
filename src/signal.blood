@@ -1,0 +1,131 @@
+namespace bloodier
+
+// The colour mode is the form of the picture on the cable, such as RGB or YCbCr.
+// macOS picks one for each monitor and has no setting for it. QuartzCore's
+// private CADisplay asks the window server for another one. Offer only modes the
+// monitor lists for the size and rate in use, and none macOS marks as virtual.
+// Never set one through IOMobileFramebuffer, which has crashed whole Macs.
+priv const SIGNAL: u64 = 54 // The value is the place in the list. 0 forgets the choice.
+priv const SIGNAL_REST: f64 = 60.0
+
+priv struct Signal { mode: QuartzRef, name: str, active: bool }
+
+priv fn signal_key(uuid: str) -> str { "signal.v1.$uuid" }
+
+// macOS calls these RGBFullRange or YCbCr444LimitedRange.
+priv fn signal_name(mode: str, depth: u64) -> str {
+    let name = if holds(mode, "RGB") { "RGB" } else if holds(mode, "444") { "YCbCr 4:4:4" }
+               else if holds(mode, "422") { "YCbCr 4:2:2" } else if holds(mode, "420") { "YCbCr 4:2:0" } else { mode.clone() }
+    if mode.ends_with("FullRange") { name.push(" · Full Range") }
+    if mode.ends_with("LimitedRange") { name.push(" · Limited Range") }
+    "$name · $depth-bit"
+}
+
+// Without the update, a link still reports the mode from before a reconnect.
+priv fn cable(display: u64) -> Option<QuartzRef> needs { PanelAPI, UI, DisplayAPI } {
+    let cls = UI.find(c"CADisplay")
+    if cls == 0 || display == 0 { return .None }
+    let all = PanelAPI.cables(QuartzRef { raw: cls })
+    for i in 0..quartz_count(all) {
+        let found = DisplayAPI.at(all, i)
+        if PanelAPI.cable_id(found).to_u64() == display { PanelAPI.reread(found); return .Some(found) }
+    }
+    .None
+}
+
+priv fn describe_signal(mode: QuartzRef) -> str needs { PanelAPI, DisplayAPI } {
+    signal_name(quartz_text(PanelAPI.coding(mode)), PanelAPI.depth(mode))
+}
+
+// Only the colour differs in these. HDR has its own switch.
+priv fn signals(display: u64) -> Vec<Signal> needs { PanelAPI, UI, DisplayAPI } {
+    let found: Vec<Signal> = []
+    let .Some(link) = cable(display) else { return move found }
+    let .Some(now) = PanelAPI.sent(link) else { return move found }
+    let current = describe_signal(now)
+    let light = quartz_text(PanelAPI.light(now))
+    let all = PanelAPI.offered(link) ?? QuartzRef {}
+    for i in 0..quartz_count(all) {
+        let mode = DisplayAPI.at(all, i)
+        if PanelAPI.wide(mode) != PanelAPI.wide(now) || PanelAPI.tall(mode) != PanelAPI.tall(now) { continue }
+        let gap = PanelAPI.rate(mode) - PanelAPI.rate(now)
+        if gap > 0.001 || gap < -0.001 || quartz_text(PanelAPI.light(mode)) != light { continue }
+        let name = describe_signal(mode)
+        let known = PanelAPI.made_up(mode) && name != current
+        for old in found { if old.name == name { known = true } }
+        if !known { let active = name == current; found.push(Signal { mode, name: move name, active }) }
+    }
+    move found
+}
+
+priv fn signal_choices(display: u64) -> Vec<Preset> needs { PanelAPI, UI, DisplayAPI } {
+    let found: Vec<Preset> = []
+    let all = signals(display)
+    if all.len() < 2 { return move found }
+    for s in all { found.push(Preset { index: found.len() + 1, name: s.name.clone(), active: s.active }) }
+    if !setting(signal_key(platform_identity(display))).is_empty() { found.push(Preset { index: 0, name: "Let macOS Choose", active: false }) }
+    move found
+}
+
+// Reads the list again first, since the old one can be out of date.
+priv fn send_signal(display: u64, name: str) -> bool needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    let .Some(link) = cable(display) else { return false }
+    let listed = for s in signals(display) {
+        if s.name != name { continue }
+        if s.active { return true }
+        PanelAPI.send(link, s.mode)
+        break true
+    } else { false }
+    if !listed { return false }
+    for _ in 0..40 {
+        for s in signals(display) { if s.active && s.name == name { return true } }
+        pause(0.05)
+    }
+    false
+}
+
+priv fn use_signal(b: Button, dry: bool) -> Outcome needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    let uuid = platform_identity(b.display)
+    if uuid.is_empty() { return refused("macOS reports no unique identity for this display.") }
+    let key = signal_key(uuid)
+    if b.value == 0 {
+        if !dry && !store_setting(key, "") { return refused("Could not forget the colour mode.") }
+        return Outcome { code: 0, message: "${if dry { "Preview only: " } else { "" }}macOS chooses the next time this display connects." }
+    }
+    let old = ""
+    let wanted = ""
+    let place = 0u64
+    for s in signals(b.display) {
+        place += 1
+        if s.active { old = s.name.clone() }
+        if place == b.value { wanted = s.name.clone() }
+    }
+    if place < 2 { return refused("macOS offers one colour mode for this display.") }
+    if wanted.is_empty() { return refused("Choose a number from the display's own list.") }
+    let message = "Colour mode: ${if old == wanted { "" } else { "$old → " }}$wanted"
+    if dry { return Outcome { code: 0, message: "Preview only: $message" } }
+    if old != wanted {
+        let done = send_signal(b.display, wanted)
+        if !done || !ask_to_keep("${screen_name(b.display)} is now sent $wanted.", "Keep") {
+            if !old.is_empty() && !send_signal(b.display, old) { return refused("Could not go back. Unplug the display and plug it in again.") }
+            if !done { return refused("macOS did not change the colour mode.") }
+            return Outcome { code: 3, message: "Went back to $old." }
+        }
+    }
+    if !store_setting(key, wanted) { return refused("The colour mode changed, but it could not be saved.") }
+    Outcome { code: 0, message: move message }
+}
+
+// macOS can go back to its own choice after sleep or a reconnect. Another app may
+// do the same, and a monitor may drop out at every change. So after four tries in
+// a row, wait a minute before each new one.
+priv fn restore_signal(display: u64, uuid: str) needs { PanelAPI, UI, DisplayAPI, LightAPI } {
+    let wanted = setting(signal_key(uuid))
+    if wanted.is_empty() { return }
+    let key = ns("BDRest$uuid")
+    let rest = if DisplayAPI.get(quartz_local(), key) is .Some(end) { std.num.max(UI.remaining(end), 0.0) } else { 0.0 }
+    if rest > SIGNAL_REST * 3.0 { return }
+    for s in signals(display) { if s.active && s.name == wanted { return } }
+    DisplayAPI.set(quartz_local(), UI.date(UI.date_class(), rest + SIGNAL_REST), key)
+    let _ = send_signal(display, wanted)
+}

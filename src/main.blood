@@ -1,9 +1,13 @@
 namespace bloodier
 
+// Also in mac/Info.plist. make verify checks that they match.
+priv const VERSION: str = "0.1.0"
+
 priv const HELP: str = """
 BloodierDisplay
   bloodier                           Open the menu bar app
-  bloodier list [--json]             Show online displays and their current modes
+  bloodier list [--json] [--watch]   Show online displays and their current modes.
+      --watch prints them again after each change
   bloodier layout [--json]           Show positions in desktop coordinates
   bloodier identify [DISPLAY]        Show screen numbers for two seconds
   bloodier mirror SOURCE TARGET [--dry-run]
@@ -12,31 +16,75 @@ BloodierDisplay
   bloodier favourite DISPLAY SLOT save|use|clear [--dry-run]
   bloodier main DISPLAY [--dry-run]
   bloodier move DISPLAY SIDE ANCHOR [ALIGNMENT] [--dry-run]
+  bloodier size DISPLAY [--json]     Show a display's sharp sizes
+  bloodier size DISPLAY larger|smaller|WxH [--dry-run]
+      Make text larger or smaller, at once
+  bloodier size DISPLAY add|remove [--dry-run]
+      Add or remove finer steps. Needs an admin password
+  bloodier size DISPLAY hide-notch|show-notch [--dry-run]
+      Start the desktop below a MacBook's notch
   bloodier brightness DISPLAY [--json]
   bloodier brightness DISPLAY PERCENT [--dry-run]
+  bloodier brightness DISPLAY up|down
+      Do what the brightness keys do
   bloodier dim DISPLAY [PERCENT]      Read or set only the software layer
-  bloodier contrast DISPLAY [PERCENT] Read or set a monitor's contrast
+  bloodier CONTROL DISPLAY [PERCENT]  Read or set one control
+      Monitor: contrast, volume, sharpness,
+      red-gain, green-gain, blue-gain
+      Picture: shade, tone, gamma, warmth, red, green, blue,
+      boost
+  bloodier vcp DISPLAY CODE [VALUE]  Read or send any DDC code, in hexadecimal
+  bloodier edid DISPLAY              Print a monitor's description of itself, in hexadecimal
+  bloodier blackout DISPLAY on|off   Make one display black
+  bloodier invert DISPLAY on|off     Swap light and dark, like a negative
+  bloodier colours DISPLAY 2-64|all  Keep only so many steps of each colour
+  bloodier rotate DISPLAY [0|90|180|270] [--dry-run]
+  bloodier preset DISPLAY [NUMBER]   List or choose an Apple reference preset
+  bloodier profile DISPLAY [NUMBER]  List or choose a colour profile. 0 is the factory one
+  bloodier signal DISPLAY [NUMBER]   List or choose the colour mode, e.g. RGB. 0 lets macOS choose
+  bloodier hdr DISPLAY [on|off]      Read or switch high dynamic range
+  bloodier name DISPLAY [INPUT] NAME Rename a display or one of its inputs.
+      \"\" goes back to the old name
+  bloodier virtual WxH[@Hz][:2x]     Add a virtual screen until the app quits. Up to four
+  bloodier disconnect DISPLAY        Switch one display off, as if unplugged
+  bloodier pip [stop|flip|rotate|pointer|crop|whole|window|DISPLAY]
+      Show a window or display in a floating window
+  bloodier pip 60fps|30fps|15fps|5fps
+  bloodier reconnect                 Bring disconnected displays back
+  bloodier appearance [dark-mode|night-shift|true-tone|auto-brightness on|off]
+  bloodier automation [same-brightness|built-in-off|arrangement|dark-room|links on|off]
+  bloodier automation same-brightness difference
+      Move brightness together but keep the difference
+  bloodier automation same-brightness DISPLAY on|off
+      Let one display follow the others or not
   bloodier input DISPLAY [--json]    Show a monitor's inputs
   bloodier input DISPLAY INPUT [--dry-run]
-                                    Switch input, e.g. usb-c, hdmi, dp2 or 17
+      Switch input, e.g. usb-c, hdmi, dp2 or 17
   bloodier modes DISPLAY [--json]    Show the display's Quartz mode IDs
   bloodier set DISPLAY MODE --dry-run
   bloodier set DISPLAY MODE          Try a mode with a 15-second confirmation
   bloodier set DISPLAY WxH[@Hz][:1x|:2x] [--dry-run]
-                                    Select one exact timing, e.g. 1440x900@59.94:2x
+      Select one exact timing, e.g. 1440x900@59.94:2x
+  bloodier settings save|load FILE   Save every choice to a file, or replace them with a file's
+  bloodier mcp                       Let an AI tool use these commands
   bloodier menu --json               Inspect the menu without showing it
   bloodier menu --count              Count native menu items offscreen
+  bloodier --version                 Show the version
 
-Use decimal IDs from list and modes. Keep applies until logout.
-Sides: left, right, above, below. Alignment: start, centre (default), end.
+DISPLAY is an ID from list, which can change when you reconnect. It can also be
+main, built-in, a UUID, or a name or its beginning, such as dell.
+MODE is an ID from modes. Keep applies until logout.
+The menu bar app puts a chosen size back when it opens or the display reconnects.
+Sides: left, right, above, below. Alignment: start, centre (default), end, or
+points from the start of the edge, such as 120 or -80.
 Brightness and contrast use 0 to 100. Software dimming needs the menu app and stops at 10.
 The menu bar app and interactive changes require a graphical login.
 """
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv enum Command {
-    App, Help, Menu, MenuCount, Invalid,
-    List { json: bool },
+    App, Help, Version, Menu, MenuCount, Reconnect, Agent, Invalid,
+    List { json: bool, watch: bool },
     Layout { json: bool },
     Identify { display: u64 },
     Mirror { source: u64, target: u64, dry: bool },
@@ -44,7 +92,16 @@ priv enum Command {
     Favourite { action: Button, dry: bool },
     Arrange { action: Placement, dry: bool },
     Light { display: u64, wanted: Option<u64>, dry: bool, json: bool, method: u64 },
-    Input { display: u64, wanted: Option<u64>, dry: bool, json: bool },
+    Vcp { display: u64, code: u64, wanted: Option<u64> },
+    Tell { action: Button },
+    Rules,
+    Name { display: u64, code: u64, text: str },
+    Panel { action: Button, read: bool, dry: bool },
+    Appearance { value: u64 },
+    Edid { display: u64 },
+    Backup { path: str, load: bool },
+    Input { display: u64, wanted: str, dry: bool, json: bool },
+    Size { display: u64, step: u64, wanted: Option<TimingQuery>, dry: bool, json: bool },
     Modes { display: u64, json: bool },
     Set { display: u64, mode: u64, dry_run: bool },
     Exact { display: u64, query: TimingQuery, dry: bool },
@@ -52,11 +109,12 @@ priv enum Command {
 
 priv fn number(value: str) -> Option<u64> {
     if value.is_empty() || value.len() > 10 { return .None }
+    let n = 0u64
     for i in 0..value.len() {
         let c = value.byte(i)
         if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
     }
-    let n = std.num.parse_u64(value) ?? std.u64.MAX
     if n > 4294967295 { return .None }
     .Some(n)
 }
@@ -66,9 +124,15 @@ priv fn parse(args: Vec<str>) -> Command {
     if n == 0 { return .App }
     match args[0] {
         "help" | "--help" | "-h" if n == 1 => .Help,
+        "--version" if n == 1 => .Version,
         "menu" if n == 2 && args[1] == "--json" => .Menu,
         "menu" if n == 2 && args[1] == "--count" => .MenuCount,
-        "list" if n == 1 || (n == 2 && args[1] == "--json") => .List { json: n == 2 },
+        "list" => {
+            let json = args.contains("--json")
+            let watch = args.contains("--watch")
+            if n != 1 + (if json { 1u64 } else { 0 }) + if watch { 1 } else { 0 } { return .Invalid }
+            .List { json, watch }
+        },
         "layout" if n == 1 || (n == 2 && args[1] == "--json") => .Layout { json: n == 2 },
         "identify" if n == 1 => .Identify { display: 0 },
         "identify" if n == 2 => {
@@ -100,25 +164,71 @@ priv fn parse(args: Vec<str>) -> Command {
             .Favourite { action: Button { op, display, value }, dry: n == 5 }
         },
         "main" | "move" => parse_placement(args),
-        "brightness" | "dim" | "contrast" if n >= 2 && n <= 4 => {
+        "brightness" | "dim" if n >= 2 => parse_light(args),
+        "vcp" if n == 3 || n == 4 => {
             let .Some(display) = number(args[1]) else { return .Invalid }
-            let method = match args[0] { "dim" => 3, "contrast" => 4, _ => 0 }
-            if n == 2 || (n == 3 && args[2] == "--json") {
-                return .Light { display, wanted: .None, dry: false, json: n == 3, method }
-            }
-            let .Some(percent) = number(args[2]) else { return .Invalid }
-            if percent > 100 || (n == 4 && args[3] != "--dry-run") { return .Invalid }
-            .Light { display, wanted: .Some(percent), dry: n == 4, json: false, method }
+            let .Some(code) = hex_number(args[2]) else { return .Invalid }
+            let wanted: Option<u64> = if n == 4 { hex_number(args[3]) } else { .None }
+            if code > 255 || (n == 4 && wanted is .None) { return .Invalid }
+            .Vcp { display, code, wanted }
+        },
+        "colours" if n == 3 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            let steps = if args[2] == "all" { 0 } else { number(args[2]) ?? 1 }
+            if steps == 1 || steps > 64 { return .Invalid }
+            .Tell { action: Button { op: PICTURE, display, value: POSTER + steps } }
+        },
+        "blackout" | "invert" if n == 3 && (args[2] == "on" || args[2] == "off") => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            let on: u64 = if args[2] == "on" { 1 } else { 0 }
+            .Tell { action: if args[0] == "invert" { Button { op: PICTURE, display, value: 2 + on } } else { Button { op: BLACKOUT, display, value: on } } }
+        },
+        "rotate" | "preset" | "profile" | "signal" | "hdr" if n >= 2 && n <= 4 => parse_panel(args),
+        "reconnect" if n == 1 => .Reconnect,
+        "settings" if n == 3 && (args[1] == "save" || args[1] == "load") && !args[2].is_empty() => .Backup { path: args[2].clone(), load: args[1] == "load" },
+        "virtual" if n == 2 => {
+            let .Some(spec) = virtual_spec(args[1]) else { return .Invalid }
+            .Tell { action: Button { op: VIRTUAL_SCREEN, value: packed(spec) } }
+        },
+        "mcp" if n == 1 => .Agent,
+        "automation" if n == 1 => .Rules,
+        "automation" if n >= 3 => parse_rule(args),
+        "name" if n == 3 || n == 4 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            let code = if n == 4 { input_code(args[2]) ?? 0 } else { 0 }
+            if (n == 4 && code == 0) || args[n - 1].starts_with("--") { return .Invalid }
+            .Name { display, code, text: args[n - 1].clone() }
+        },
+        "pip" if n < 3 => {
+            let value = if n == 1 { PICK } else { match args[1] {
+                "stop" => END, "flip" => FLIP, "rotate" => QUARTER, "pointer" => POINTER, "window" => FLOAT, "crop" => CROP, "whole" => WHOLE,
+                "60fps" => PACE, "30fps" => PACE + 1, "15fps" => PACE + 2, "5fps" => PACE + 3,
+                _ => FILL + (number(args[1]) ?? 0),
+            } }
+            if value == FILL { return .Invalid }
+            .Tell { action: Button { op: CAPTURE, value } }
+        },
+        "edid" if n == 2 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            .Edid { display }
+        },
+        "appearance" if n == 1 => .Appearance { value: 0 },
+        "appearance" if n == 3 && (args[2] == "on" || args[2] == "off") && switch_kind(args[1]) != 0 =>
+            .Appearance { value: switch_kind(args[1]) * 2 + if args[2] == "on" { 1 } else { 0 } },
+        "disconnect" if n == 2 => {
+            let .Some(display) = number(args[1]) else { return .Invalid }
+            .Tell { action: Button { op: PLUG, display } }
         },
         "input" if n >= 2 && n <= 4 => {
             let .Some(display) = number(args[1]) else { return .Invalid }
             if n == 2 || (n == 3 && args[2] == "--json") {
-                return .Input { display, wanted: .None, dry: false, json: n == 3 }
+                return .Input { display, wanted: "", dry: false, json: n == 3 }
             }
             if n == 4 && args[3] != "--dry-run" { return .Invalid }
-            let .Some(code) = input_code(args[2]) else { return .Invalid }
-            .Input { display, wanted: .Some(code), dry: n == 4, json: false }
+            if args[2].starts_with("--") { return .Invalid }
+            .Input { display, wanted: args[2].clone(), dry: n == 4, json: false }
         },
+        "size" => parse_size(args),
         "modes" if n == 2 || (n == 3 && args[2] == "--json") => {
             let .Some(display) = number(args[1]) else { return .Invalid }
             .Modes { display, json: n == 3 }
@@ -129,15 +239,155 @@ priv fn parse(args: Vec<str>) -> Command {
             let .Some(query) = timing_query(args[2]) else { return .Invalid }
             .Exact { display, query, dry: n == 4 }
         },
-        _ => .Invalid,
+        _ => if n >= 2 && knob(args[0]) != 0 { parse_light(args) } else { .Invalid },
     }
 }
 
-priv fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("$s\n")?
+priv fn parse_rule(args: Vec<str>) -> Command {
+    let n = args.len()
+    let kind = rule_kind(args[1])
+    let last = args[n - 1]
+    let on = last == "on"
+    if kind == 0 || n > 4 || (!on && last != "off" && (kind != TOGETHER || n != 3 || last != "difference")) { return .Invalid }
+    if n == 3 { return .Tell { action: Button { op: RULE, value: kind * 100 + if last == "difference" { APART } else if on { 1 } else { 0 } } } }
+    let display = number(args[2]) ?? 0
+    if kind != TOGETHER || display == 0 { return .Invalid }
+    .Tell { action: Button { op: RULE, display, value: kind * 100 + if on { JOIN } else { LEAVE } } }
 }
 
-priv fn list_displays(json: bool) needs { DisplayAPI, LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+// The words of a command that name a display, unless they are numbers already.
+priv fn display_places(args: Vec<str>) -> Vec<u64> {
+    let n = args.len()
+    let first = if n == 0 { "" } else { args[0] }
+    let places: Vec<u64> = match first {
+        "" | "help" | "-h" | "--help" | "--version" | "menu" | "list" | "layout" | "appearance" | "reconnect" | "mcp" | "virtual" | "settings" => [],
+        "mirror" => [1, 2],
+        "move" => [1, 3],
+        "automation" => if n == 4 { [2] } else { [] },
+        "pip" => if parse(args) is .Invalid { [1] } else { [] },
+        _ => [1],
+    }
+    [i for i in places if i < n && number(args[i]) is .None && !args[i].starts_with("-") && !args[i].is_empty()]
+}
+
+// What a command would be with IDs in place of names.
+priv fn with_ids(words: Vec<str>) -> Vec<str> {
+    let copy = words.clone()
+    for i in display_places(copy) { copy[i] = "1" }
+    move copy
+}
+
+priv fn display_answers(name: str, uuid: str, word: Vec<u8>, whole: bool) -> bool {
+    let full = squeeze(name)
+    full == word || squeeze(uuid) == word || (!whole && full.len() > word.len() && full[..word.len()] == word[..])
+}
+
+// A whole name wins over the beginning of another one.
+priv fn named_displays(text: str) -> Vec<u64> needs { UI, DisplayAPI } {
+    let found: Vec<u64> = []
+    let word = squeeze(text)
+    if platform_scan() <= 0 || word.is_empty() { return move found }
+    for whole in [true, false] {
+        for i in 0..platform_count() {
+            let d = read_display(i)
+            if (d.main && word == squeeze("main")) || (d.built_in && word == squeeze("built-in")) ||
+               display_answers(d.name, platform_identity(d.id), word, whole) { found.push(d.id) }
+        }
+        if !found.is_empty() { break }
+    }
+    move found
+}
+
+// Wait for the screen, so a script gets its ID. The app takes it away again if
+// macOS refuses the size. This process can't read the size of a later screen.
+priv fn new_screen(before: Vec<u32>) -> u8 needs { UI, DisplayAPI, LightAPI, std.sys.Stdio, std.os.Libc } {
+    for _ in 0..20 {
+        pause(0.25)
+        for d in online_displays() {
+            if !virtual_id(d) || before.contains(d) { continue }
+            pause(1.5)
+            if online_displays().contains(d) { line("Added display $d."); return 0 }
+        }
+    }
+    report(refused("macOS did not connect this virtual screen."))
+}
+
+priv fn hex_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 4 { return .None }
+    let value = 0u64
+    for i in 0..text.len() { value = value * 16 + hex_digit(text.byte(i))? }
+    .Some(value)
+}
+
+// Sixteen bytes a line, so xxd -r -p turns it back into a file.
+priv fn hex_text(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let text = ""
+    for i in 0..bytes.len() {
+        if i != 0 && i % 16 == 0 { text.push("\n") }
+        let n = bytes[i].to_u64()
+        text.push(digits[n / 16..n / 16 + 1])
+        text.push(digits[n % 16..n % 16 + 1])
+    }
+    text
+}
+
+priv fn parse_light(args: Vec<str>) -> Command {
+    let n = args.len()
+    if n > 4 { return .Invalid }
+    let .Some(display) = number(args[1]) else { return .Invalid }
+    let method = if args[0] == "dim" { 3 } else { knob(args[0]) }
+    if n == 2 || (n == 3 && args[2] == "--json") {
+        return .Light { display, wanted: .None, dry: false, json: n == 3, method }
+    }
+    if n == 3 && args[0] == "brightness" && (args[2] == "up" || args[2] == "down") {
+        return .Tell { action: Button { op: LIGHT, display, value: if args[2] == "up" { STILL + 1 } else { STILL - 1 } } }
+    }
+    let .Some(percent) = number(args[2]) else { return .Invalid }
+    if percent > 100 || (n == 4 && args[3] != "--dry-run") { return .Invalid }
+    .Light { display, wanted: .Some(percent), dry: n == 4, json: false, method }
+}
+
+priv fn parse_panel(args: Vec<str>) -> Command {
+    let n = args.len()
+    let .Some(display) = number(args[1]) else { return .Invalid }
+    let op = match args[0] { "rotate" => TURN, "preset" => PRESET, "profile" => PROFILE, "signal" => SIGNAL, _ => HDR }
+    if n == 2 { return .Panel { action: Button { op, display }, read: true, dry: false } }
+    if n == 4 && args[3] != "--dry-run" { return .Invalid }
+    let wanted: Option<u64> = if op != HDR { number(args[2]) } else if args[2] == "on" { .Some(1) } else if args[2] == "off" { .Some(0) } else { .None }
+    let .Some(value) = wanted else { return .Invalid }
+    if op == TURN && (value > 270 || value % 90 != 0) { return .Invalid }
+    .Panel { action: Button { op, display, value }, read: false, dry: n == 4 }
+}
+
+priv fn panel_command(b: Button, read: bool, dry: bool) -> u8
+    needs { PanelAPI, UI, DisplayAPI, LightAPI, std.sys.Stdio, std.os.Libc } {
+    if !read { return report(change_panel(b, dry)) }
+    if b.op == PROFILE { return list_choices(profile_choices(b.display)) }
+    if b.op == SIGNAL { return list_choices(signal_choices(b.display)) }
+    if panel_screen(b.display) is .Some(screen) {
+        if b.op == TURN { line("Rotation: ${turn_title(PanelAPI.turned(screen).to_u64())}"); return 0 }
+        if b.op == HDR {
+            line(if !PanelAPI.has_hdr(screen) { "HDR: unavailable" } else if PanelAPI.hdr(screen) { "HDR: on" } else { "HDR: off" })
+            return 0
+        }
+        return list_choices(preset_list(screen))
+    }
+    report(refused("macOS offers no such settings for this display."))
+}
+
+priv fn list_choices(choices: Vec<Preset>) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    if choices.is_empty() { return report(refused("macOS offers no such settings for this display.")) }
+    for item in choices { line("${if item.active { "*" } else { " " }} ${item.index}  ${item.name}") }
+    0
+}
+
+// A script must notice when a full disk cut its file short.
+priv fn line(s: str) needs { std.sys.Stdio, std.os.Libc } {
+    try { std.sys.Stdio.write_out("$s\n")? } catch { std.sys.IoError { .. } => std.os.exit(1) }
+}
+
+priv fn list_displays(json: bool) needs { UI, DisplayAPI, LightIO, std.sys.Stdio, std.os.Libc } {
     let displays: Vec<Display> = []
     for i in 0..platform_count() {
         let d = read_display(i)
@@ -148,105 +398,179 @@ priv fn list_displays(json: bool) needs { DisplayAPI, LightIO, std.sys.Stdio } f
             let suffix = if d.brightness is .Some(level) {
                 "  ${light_title(level)} ${level.percent}%"
             } else { "" }
-            line("${d.id}  ${display_label(d)}  ${summary(d.current)}  [${d.current.id}] at (${d.x}, ${d.y})$suffix")?
+            line("${d.id}  ${display_label(d)}  ${summary(d.current)}  [${d.current.id}] at (${d.x}, ${d.y})$suffix")
         }
     }
-    if json { line(std.json.encode(displays))? }
-    else if platform_count() == 0 { line("No displays online.")? }
+    if json { line(list_json([display_json(d) for d in displays])) }
+    else if platform_count() == 0 { line("No displays online.") }
 }
 
-priv fn list_modes(s: Screen, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+// macOS tells only a program that handles events about a change.
+priv fn wait_for_change() needs { UI, DisplayAPI } {
+    while true { let _ = UI.next(app(), std.u64.MAX, UI.date(UI.date_class(), 1000000.0), global_string(UI.default_mode()), true) }
+}
+
+// Starts the list over in this same process. A command that has read the
+// displays can't read one that connects later.
+@c_fn("bloodier_moved")
+pub fn display_moved(_display: u32, change: u32, json: u64) {
+    if change & 1 == 1 { return } // It is only about to change.
+    provide { std.Unsafe } {
+        provide { UI, DisplayAPI, LightAPI, RuleAPI } {
+            let _ = LightAPI.delay(999999)
+            let .Some(program) = RuleAPI.program(RuleAPI.bundle(QuartzRef { raw: UI.find(c"NSBundle") })) else { return }
+            let path = RuleAPI.bytes(program)
+            let _ = RuleAPI.become(path, [path, RuleAPI.bytes(ns("list")), RuleAPI.bytes(ns("--watch")), if json == 1 { RuleAPI.bytes(ns("--json")) } else { 0 }, 0])
+        }
+    }
+}
+
+priv fn list_modes(s: Screen, json: bool) needs { std.sys.Stdio, std.os.Libc } {
     if json {
-        line(std.json.encode(s.modes))?
+        line(modes_json(s.modes))
         return
     }
-    line("${display_label(s.display)} · * current")?
+    line("${display_label(s.display)} · * current")
     let ambiguous = ambiguous_ids(s.modes)
     for m in s.modes {
         let mark = if m == s.display.current { "*" } else { " " }
         let note = if !selectable(m) { " · unavailable" }
                    else if ambiguous.contains(m.id) { " · ambiguous ID" } else { "" }
-        line("$mark ${m.id}  ${summary(m)} · ${m.pixel_width} × ${m.pixel_height} px$note")?
+        line("$mark ${m.id}  ${summary(m)} · ${m.pixel_width} × ${m.pixel_height} px$note")
     }
 }
 
 priv fn light_command(panel: Panel, wanted: Option<u64>, dry: bool, json: bool, method: u64) -> u8
-    needs { LightIO, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Some(level) = read_method(panel, method) else {
-        std.sys.Stdio.eprintln("No independent ${if method == 4 { "contrast" } else { "brightness" }} control for this display.")
+    needs { UI, DisplayAPI, LightAPI, LightIO, std.sys.Stdio, std.os.Libc } {
+    let uuid = if method >= SHADE { platform_identity(panel.id) } else { "" }
+    let found: Option<Brightness> = if method < SHADE { read_method(panel, method) } else if uuid.is_empty() || (method == BOOST && !can_boost(panel.id.to_u32())) { .None } else { .Some(picture_level(uuid, method)) }
+    let .Some(level) = found else {
+        std.sys.Stdio.eprintln("No independent ${if method < 4 { "brightness" } else { knob_name(method) }} control for this display.")
         return 1
     }
     if wanted is .Some(value) {
-        let actual = adjust(panel.id, level, value, dry)
+        if method == BOOST && value > 0 && !dry {
+            // It starts where the display's own range ends.
+            if read_light(panel, false) is .Some(own) { let _ = adjust(panel.id, own, 100, false) }
+        }
+        let actual = if method < SHADE || dry || value < level.minimum { adjust(panel.id, level, value, dry) } else { set_picture(panel.id, uuid, method, value) }
         if actual == -3 {
             std.sys.Stdio.eprintln("Choose a level between ${level.minimum} and 100.")
             return 2
         }
         if actual == -2 {
-            std.sys.Stdio.eprintln("Open BloodierDisplay to use software dimming.")
+            std.sys.Stdio.eprintln(if method < SHADE { "Open BloodierDisplay to use software dimming." }
+                                   else { "Saved. It applies while BloodierDisplay is open." })
             return 1
         }
         if actual < 0 || actual > 100 {
             std.sys.Stdio.eprintln("Could not verify the change. Check the display and try again.")
             return 1
         }
+        if method == 0 && !dry { set_ends(panel.id, light_method(level), level.percent, value.to_i64()) }
         if dry {
-            line("Preview only: ${light_title(level)} ${level.percent}% → $value%")?
+            line("Preview only: ${light_title(level)} ${level.percent}% → $value%")
         } else {
-            line("${light_title(level)}: $actual%")?
+            line("${light_title(level)}: $actual%")
         }
     } else if json {
-        line(std.json.encode(level))?
+        line(level_json(level))
     } else {
-        line("${light_title(level)}: ${level.percent}%")?
+        line("${light_title(level)}: ${level.percent}%")
     }
     0
 }
 
-priv fn input_command(panel: Panel, wanted: Option<u64>, dry: bool, json: bool) -> u8
-    needs { UI, DisplayAPI, LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn vcp_command(display: u64, code: u8, wanted: Option<u64>) -> u8
+    needs { DisplayAPI, LightIO, std.sys.Stdio, std.os.Libc } {
+    if find_panel(display) is .Some(panel) && monitor_ready(panel) {
+        if wanted is .Some(value) {
+            if code == 0 || (code >= 4 && code <= 10) {
+                std.sys.Stdio.eprintln("This code restores factory settings. Use the monitor's own menu for that.")
+                return 2
+            }
+            match set_code(display, code, value) {
+                .Done | .Silent => { return 0 },
+                _ => { std.sys.Stdio.eprintln("The monitor did not confirm the change."); return 1 },
+            }
+        }
+        if read_vcp(display, code) is .Some(now) { line("${now.value} of ${now.top}"); return 0 }
+    }
+    std.sys.Stdio.eprintln("No answer from display $display for this code.")
+    1
+}
+
+priv fn input_command(panel: Panel, wanted: str, dry: bool, json: bool) -> u8
+    needs { UI, DisplayAPI, LightIO, std.sys.Stdio, std.os.Libc } {
     let .Some(state) = read_inputs(panel) else {
         std.sys.Stdio.eprintln("This display does not report an input.")
         return 1
     }
-    let .Some(code) = wanted else {
-        if json { line(std.json.encode(state))?; return 0 }
-        for c in state.choices { line("${if c.code == state.current { "*" } else { " " }} ${c.code}  ${c.name}")? }
-        if !state.listed { line("Common inputs. This monitor does not list its own.")? }
+    if wanted.is_empty() {
+        if json { line(inputs_json(state)); return 0 }
+        for c in state.choices { line("${if c.code == state.current { "*" } else { " " }} ${c.code}  ${c.name}") }
+        if !state.listed { line("Common inputs. This monitor does not list its own.") }
         return 0
     }
+    let code = chosen_input(state, wanted)
     let name = shown_input(state, code)
     let now = shown_input(state, state.current)
-    if state.listed && ![c.code for c in state.choices].contains(code) {
+    if code == 0 || (state.listed && ![c.code for c in state.choices].contains(code)) {
         std.sys.Stdio.eprintln("This monitor lists only ${choice_names(state.choices)}.")
         return 1
     }
-    if code == state.current { line("Already on $name.")?; return 0 }
-    if dry { line("Preview only: $now → $name")?; return 0 }
-    match set_input(panel.id, code) {
-        .Done => { line("Input: $name")?; return 0 },
-        .Silent => { line("Asked for $name. The monitor stopped answering for a moment, which is normal while it switches.")?; return 0 },
+    if code == state.current { line("Already on $name."); return 0 }
+    if dry { line("Preview only: $now → $name"); return 0 }
+    match set_code(panel.id, INPUT_CODE, code) {
+        .Done => { line("Input: $name"); return 0 },
+        .Silent => { line("Asked for $name. The monitor stopped answering for a moment, which is normal while it switches."); return 0 },
         .Stayed => std.sys.Stdio.eprintln("The monitor still reports $now. Check that something is connected to $name."),
         .Refused => std.sys.Stdio.eprintln("The monitor did not accept $name."),
     }
     1
 }
 
-priv fn run(cmd: Command) -> u8 needs { DisplayAPI, UI, LightAPI, VirtualAPI, KeyboardAPI, Driver, LayoutDriver, MirrorDriver, Slots, LightIO, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run(cmd: Command) -> u8 needs { FileAPI, DisplayAPI, UI, LightAPI, VirtualAPI, PanelAPI, KeyboardAPI, RuleAPI, AgentAPI, Driver, LayoutDriver, MirrorDriver, Slots, LightIO, std.sys.Stdio, std.os.Libc } {
     match cmd {
         .App => { return run_app() },
-        .Invalid => { std.sys.Stdio.eprintln(HELP); return 2 },
-        .Help => { line(HELP)?; return 0 },
-        .Menu => { line(std.json.encode(menu_rows(false)))?; return 0 },
-        .MenuCount => { line("${inspect_menu()}")?; return 0 },
+        .Invalid => { return 2 },
+        .Help => { line(HELP); return 0 },
+        .Version => { line("BloodierDisplay $VERSION"); return 0 },
+        .Agent => { return serve_agent() },
+        .Menu => { line(list_json([row_json(row) for row in menu_rows(false)])); return 0 },
+        .Reconnect => { return report(bring_back()) },
+        .Rules => {
+            for kind in NAMED_RULES {
+                let note = if kind == ROOM && room_light() is .Some(lux) { " ($lux lux now)" } else { "" }
+                line("${rule_name(kind)}: ${if kind == TOGETHER && together() == APART { "difference" } else if rule_on(kind) { "on" } else { "off" }}$note")
+            }
+            return 0
+        },
+        .Name { display, code, text } => {
+            if platform_scan() <= 0 { return 1 }
+            return report(rename(display, code, text))
+        },
+        .Appearance { value } => {
+            if value != 0 { return report(write_switch(value / 2, value % 2 == 1)) }
+            for kind in DARK..=AUTO {
+                line("${switch_title(kind)}: ${if read_switch(kind) is .Some(on) { if on { "on" } else { "off" } } else { "unavailable" }}")
+            }
+            return 0
+        },
+        .MenuCount => { line("${inspect_menu()}"); return 0 },
         _ => (),
     }
+    if cmd is .List { json, watch } && watch { let _ = RuleAPI.watch_displays(RuleAPI.moved_fn(), if json { 1 } else { 0 }) }
     if platform_scan() < 0 {
         std.sys.Stdio.eprintln("Quartz could not list displays.")
         return 1
     }
     let id = match cmd {
-        .List { json } => { list_displays(json)?; return 0 },
+        .List { json, watch } => {
+            list_displays(json)
+            if watch { wait_for_change() }
+            return 0
+        },
         .Identify { display } => {
             if identify(display, true) { return 0 }
             std.sys.Stdio.eprintln("No matching active, unmirrored display.")
@@ -254,76 +578,145 @@ priv fn run(cmd: Command) -> u8 needs { DisplayAPI, UI, LightAPI, VirtualAPI, Ke
         },
         .Layout { json } => {
             let tiles = desktop()
-            if json { line(std.json.encode(tiles))? } else { line(describe_layout(tiles))? }
+            if json { line(tiles_json(tiles)) } else { line(describe_layout(tiles)) }
             return 0
         },
         .Arrange { action, dry } => {
             let result = arrange(desktop(), action, dry)
-            if result.code == 0 { line(result.message)? }
+            if result.code == 0 { line(result.message) }
             else { std.sys.Stdio.eprintln(result.message) }
             return result.code
         },
         .Light { display, wanted, dry, json, method } => {
-            if find_panel(display) is .Some(p) { return light_command(p, wanted, dry, json, method)? }
-            std.sys.Stdio.eprintln("No online display with ID $display.")
-            return 1
+            if find_panel(display) is .Some(p) { return light_command(p, wanted, dry, json, method) }
+            return missing(display)
+        },
+        .Vcp { display, code, wanted } => { return vcp_command(display, code.to_u8(), wanted) },
+        .Backup { path, load } => {
+            let result = if load { load_settings(path) } else { save_settings(path) }
+            if load && result.code == 0 { let _ = tell_app(Button { op: BACKUP, value: 2 }) }
+            return report(result)
+        },
+        .Edid { display } => {
+            let bytes = platform_edid(display)
+            if bytes.is_empty() { return report(refused("Display $display does not share its description.")) }
+            line(hex_text(bytes))
+            return 0
+        },
+        .Panel { action, read, dry } => { return panel_command(action, read, dry) },
+        .Tell { action } => {
+            let display = if action.op == CAPTURE && action.value > FILL { action.value - FILL } else { action.display }
+            if display != 0 && find_panel(display) is .None {
+                return missing(display)
+            }
+            let before = [d for d in online_displays() if virtual_id(d)]
+            if action.op == VIRTUAL_SCREEN && before.len() >= MOST_VIRTUAL { return report(refused("Disconnect a virtual screen first. There can be $MOST_VIRTUAL.")) }
+            let answer = tell_app(action)
+            if answer == 0 { return if action.op == VIRTUAL_SCREEN { new_screen(before) } else { 0 } }
+            return report(refused(match answer {
+                1 => "No other display would stay visible.",
+                2 => "Choose a window with pip first.",
+                3 => "Choose an active, unmirrored display.",
+                _ => "Open BloodierDisplay first, or close its open dialog.",
+            }))
         },
         .Input { display, wanted, dry, json } => {
-            if find_panel(display) is .Some(p) { return input_command(p, wanted, dry, json)? }
-            std.sys.Stdio.eprintln("No online display with ID $display.")
-            return 1
+            if find_panel(display) is .Some(p) { return input_command(p, wanted, dry, json) }
+            return missing(display)
         },
         .Mirror { source, target, dry } => {
-            return report(mirror_change(links(), source, target, dry))?
+            return report(mirror_change(links(), source, target, dry))
         },
         .Favourites { display, .. } => display,
         .Favourite { action, .. } => action.display,
         .Set { display, .. } => display,
         .Exact { display, .. } => display,
+        .Size { display, .. } => display,
         .Modes { display, .. } => display,
         _ => { return 2 },
     }
     let .Some(screen) = find_display(id) else {
-        std.sys.Stdio.eprintln("No online display with ID $id.")
-        return 1
+        return missing(id)
     }
-    if cmd is .Favourite { action, dry } { return report(favourite(screen, action, dry))? }
+    if cmd is .Size { step, wanted, dry, json, .. } { return size_command(screen, step, wanted, dry, json) }
+    let uuid = platform_identity(id)
+    if cmd is .Favourite { action, dry } {
+        let result = favourite(screen, action, dry)
+        if result.code == 0 && action.op == USE && !dry { let _ = follow_size(uuid, live_mode(id)) }
+        return report(result)
+    }
     if cmd is .Favourites { json, .. } {
-        let uuid = platform_identity(id)
-        if uuid.is_empty() { return report(refused("No unique display identity."))? }
+        if uuid.is_empty() { return report(refused("No unique display identity.")) }
         let slots = saved_modes(screen, uuid)
-        if json { line(std.json.encode(slots))? }
-        else { for slot in slots { line("${slot.slot}  ${slot.title}")? } }
+        if json { line(slots_json(slots)) }
+        else { for slot in slots { line("${slot.slot}  ${slot.title}") } }
         return 0
     }
     if cmd is .Exact { query, dry, .. } {
         let .Some(mode) = exact_mode(screen.modes, query) else {
-            return report(refused("No unique desktop timing matches. Check modes $id and choose an exact mode ID."))?
+            return report(refused("No unique desktop timing matches. Check modes $id and choose an exact mode ID."))
         }
-        return report(switch_mode(screen, mode, dry))?
+        let result = switch_mode(screen, mode, dry, false)
+        if result.code == 0 && !dry { let _ = follow_size(uuid, live_mode(id)) }
+        return report(result)
     }
     if cmd is .Set { mode, dry_run, .. } {
-        let result = switch_mode(screen, mode, dry_run)
-        if result.code == 0 { line(result.message)? }
-        else { std.sys.Stdio.eprintln(result.message) }
-        return result.code
+        let result = switch_mode(screen, mode, dry_run, false)
+        if result.code == 0 && !dry_run { let _ = follow_size(uuid, live_mode(id)) }
+        return report(result)
     }
-    if cmd is .Modes { json, .. } { list_modes(screen, json)? }
+    if cmd is .Modes { json, .. } { list_modes(screen, json) }
     0
 }
 
-priv fn report(result: Outcome) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if result.code == 0 { line(result.message)? }
+priv fn missing(display: u64) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("No online display with ID $display.")
+    1
+}
+
+priv fn report(result: Outcome) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    if result.code == 0 { line(result.message) }
     else { std.sys.Stdio.eprintln(result.message) }
     result.code
 }
 
-pub fn main() -> u8 fails { std.sys.IoError } {
+// The help for one command, or a pointer to all of it.
+priv fn usage(word: str) -> str {
+    let found = "Use it like this:"
+    let on = false
+    for l in pieces(HELP, "\n") {
+        if !l.starts_with("      ") { on = !word.is_empty() && l.starts_with("  bloodier $word ") }
+        if on { found.push("\n$l") }
+    }
+    if found.ends_with(":") { "That isn't a valid command. Run \"bloodier help\" for the list." } else { found }
+}
+
+// macOS hands these over as text that is already checked. Checking it here
+// would take another 3 KB.
+priv fn typed_words() -> Vec<str> needs { RuleAPI, UI, DisplayAPI } {
+    let all = RuleAPI.typed(RuleAPI.process(QuartzRef { raw: UI.find(c"NSProcessInfo") }))
+    [quartz_text(DisplayAPI.at(all, i)) for i in 1..quartz_count(all)]
+}
+
+pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, DisplayAPI, LightAPI, VirtualAPI, KeyboardAPI, UI, Quartz, MacLights, Desktop, MacMirrors, MacSlots } {
+        provide { std.sys.Host, std.os.Libc, FileAPI, DisplayAPI, LightAPI, VirtualAPI, PanelAPI, KeyboardAPI, RuleAPI, AgentAPI, UI, Quartz, MacLights, Desktop, MacMirrors, MacSlots } {
             let pool = LightAPI.pool()
             defer LightAPI.drain(pool)
-            run(parse(std.os.args()))?
+            let args = typed_words()
+            let places = if parse(with_ids(args)) is .Invalid { [] } else { display_places(args) }
+            for i in places {
+                let found = named_displays(args[i])
+                if found.len() != 1 {
+                    std.sys.Stdio.eprintln(if found.is_empty() { "No display is called ${args[i]}. Use list to see them." }
+                                           else { "More than one display is called ${args[i]}. Use an ID from list." })
+                    return 1
+                }
+                args[i] = "${found[0]}"
+            }
+            let cmd = parse(args)
+            if cmd is .Invalid { std.sys.Stdio.eprintln(usage(args[0])) }
+            run(cmd)
         }
     }
 }
