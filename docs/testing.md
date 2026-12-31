@@ -1,6 +1,6 @@
 # Test log
 
-What was tested, on what, and what was not. Results apply to the build they name. The [parity tracker](parity.md) shows which features exist.
+What was tested, on what, and what was not. Results apply to the build they name. [What's in and what's out](scope.md) lists the features.
 
 Everything here ran on one Mac (Mac17,7) with macOS 27.0.1 and one Dell P2725HE over HDMI, or in a macOS 26.6.2 guest where stated. Simulated tests do not show that a device works.
 
@@ -253,7 +253,7 @@ The previous build could still mistake another app's answer for a missing one wh
 
 ## Guest checks
 
-The [Pro checklist](pro-parity.md) maps the vendor's paid capabilities. The first independent tests used BloodierDisplay 0.1.0 in a macOS 26.6.2 arm64 guest. One tester compared BetterDisplay 5.1.1 and the other compared 5.4.2. The results below distinguish guest coverage from work on real displays.
+The first independent tests used BloodierDisplay 0.1.0 in a macOS 26.6.2 arm64 guest. One tester compared BetterDisplay 5.1.1 and the other compared 5.4.2. The results below distinguish guest coverage from work on real displays.
 
 On 30 December 2026, build fe109dba completed the overnight run on an Apple Virtual display. All 37 alternative modes timed out to the original mode. The same menu process completed 24 rounds of menu, dimming and command checks. On build 1785921d, the confirmation and a shortcut conflict alert both appeared on the visible display when a virtual desktop was primary.
 

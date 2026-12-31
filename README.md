@@ -1,35 +1,32 @@
 <div align="center">
 
-<img src="mac/Spill.svg" width="120" alt="BloodierDisplay icon, a monitor with blood running off the screen">
+<img src="docs/images/hero.webp" width="820" alt="The name BloodierDisplay in glossy red letters, standing in blood that runs off a desk, with a small drop of blood waving above it">
 
 # BloodierDisplay
 
 Make text larger or fit more on any display, and control its brightness, inputs and layout.<br>
-A small menu bar app, written entirely in [Blood](https://blood-lang.org/).
+A small menu bar app, written entirely in [Blood](https://blood-lang.org/), for fun.
 
 ![macOS 15 or later](https://img.shields.io/badge/macOS-15_or_later-b5061f?style=flat-square&labelColor=1a1014)
 ![Apple silicon](https://img.shields.io/badge/Apple_silicon-only-b5061f?style=flat-square&labelColor=1a1014)
 ![445 KB](https://img.shields.io/badge/program-445_KB-b5061f?style=flat-square&labelColor=1a1014)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-b5061f?style=flat-square&labelColor=1a1014)](LICENSE)
 
-[Install](#install) · [Guide](docs/guide.md) · [What's missing](#whats-missing) · [Contributing](CONTRIBUTING.md)
+[Install](#install) · [Guide](docs/guide.md) · [What's in and what's out](docs/scope.md) · [Join in](CONTRIBUTING.md)
 
 <p><img src="docs/images/menu.webp" width="820" alt="The BloodierDisplay menu, with Size and Brightness sliders for two displays, next to the same Dell monitor at 1280 × 720 with larger text and at 1920 × 1080 with more space"></p>
 
 </div>
 
 > [!NOTE]
-> Version 0.1 is experimental. It has been tested on one MacBook Pro and one Dell monitor over HDMI. If you try it on something else, [tell me what happened](../../issues/new/choose).
+> This is a fun project, not a product. It works on my MacBook Pro and the one Dell I tested it on. If you try it on something else, [tell me what happened](../../issues/new/choose).
 
 ## What it does
 
 <table>
 <tr>
 <td colspan="2" valign="top">
-<picture>
-<source media="(prefers-reduced-motion: reduce)" srcset="docs/images/slider-still.webp">
-<img src="docs/images/slider.webp" alt="The Size slider moving towards Larger text and back, while the windows on a Dell monitor grow from 1920 × 1080 to 1152 × 648 and shrink again">
-</picture><br>
+<img src="docs/images/slider.webp" alt="The Size slider moving towards Larger text and back, while the windows on a Dell monitor grow from 1920 × 1080 to 1152 × 648 and shrink again"><br>
 <b>Make everything larger or smaller with one slider.</b><br>
 The monitor stays at its full resolution while the slider moves, and every size is sharp, because macOS draws it at double resolution. Add More Sizes gives external monitors finer steps, from 6 sizes to 62 on this Dell.
 </td>
@@ -74,21 +71,17 @@ Colour Mode sets the signal your Mac sends and puts it back when you reconnect. 
 
 It also does this:
 
-- Goes past 100% on the same slider and keys, on screens with range to spare such as a MacBook Pro's.
-- Warms, dims, inverts or corrects the picture on any display, or blacks one out.
-- Moves the brightness of your displays together, at the same level or keeping the difference. With macOS's automatic brightness on, monitors then follow the light in the room.
-- Puts displays back in place when you reconnect them, and switches the built-in one off while a monitor is connected.
-- Turns Dark Mode on in a dark room.
-- Rotates, renames, mirrors or disconnects a display, and sets its colour profile or Apple reference preset.
-- Hides the notch on a MacBook.
-- Saves five favourite resolutions per display.
-- Takes keyboard shortcuts you record yourself, for size, brightness, volume, blackout and favourites.
-- Adds up to four virtual screens, and can bring them back each time the app opens.
+- Goes past 100% brightness, on the same slider and keys, on screens with light to spare such as a MacBook Pro's.
+- Adds up to four virtual screens, which are desktops with no monitor.
+- Warms, dims, inverts or blacks out any display.
+- Moves the brightness of your displays together.
+- Puts displays back in place when you reconnect them.
+- Rotates, renames, mirrors or disconnects a display, and hides the notch.
+- Saves your favourite resolutions and takes shortcuts you record yourself.
 - Keeps the Mac awake, always or while a chosen display is connected.
-- Hides the parts of its menu you don't use, and saves all your choices to a file.
 - Runs from the [command line](#command-line), from links, or through an [AI tool](docs/guide.md#use-it-from-an-ai-tool).
 
-The [guide](docs/guide.md) covers each one.
+The [guide](docs/guide.md) covers these and the rest.
 
 ## What it costs your Mac
 
@@ -152,11 +145,11 @@ $ bloodier input dell usb-c
 
 A display answers to its number or its name. Run `bloodier help` for the full list.
 
-## What's missing
+## What it leaves out
 
-[BetterDisplay](https://github.com/waydabber/BetterDisplay) does more. If you need TV control over the network or HDMI-CEC, colour filters (LUTs), EDID replacement, audio processing or groups of displays, use that. The [parity tracker](docs/parity.md) lists what BloodierDisplay has and what is left.
+I kept the core features and left the rest out on purpose. There are no Intel Macs, DisplayLink docks, TVs, sound effects, LUTs, home-made colour profiles or EDID tricks here. [BetterDisplay](https://github.com/waydabber/BetterDisplay) has far more, so use it if you need them. [What's in and what's out](docs/scope.md) has the full list.
 
-I haven't tested HDR, volume, DisplayPort, USB-C, docks, DisplayLink or two external monitors at once. Intel Macs aren't supported.
+I haven't tested HDR monitors, volume, DisplayPort, USB-C, docks or two external monitors at once.
 
 ## How it works
 
@@ -168,8 +161,8 @@ These helped me work out the undocumented parts:
 - [nriley/brightness](https://github.com/nriley/brightness) for the built-in display
 - [Alin Panaitiu](https://notes.alinpanaitiu.com/Decoding-monitor-EDID-on-macOS/) for reading a monitor's identity
 
-## Contributing
+## Join in
 
-Results from other monitors help most right now. There's an [issue form](../../issues/new/choose) for that. For code, start with [Contributing](CONTRIBUTING.md).
+Try it on your monitor and [tell me how it went](../../issues/new/choose), pick something that's [up for grabs](docs/scope.md#up-for-grabs), or send something silly. [Contributing](CONTRIBUTING.md) has the build steps and a map of the source.
 
 [MIT licence](LICENSE). BloodierDisplay is an independent project. It isn't affiliated with or endorsed by BetterDisplay or Kodeon Software.

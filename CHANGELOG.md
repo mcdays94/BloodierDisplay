@@ -2,7 +2,7 @@
 
 ## 0.1.0 (not released yet)
 
-First public version. Experimental, for Apple silicon and macOS 15 or later.
+First public version, for Apple silicon and macOS 15 or later. [What's in and what's out](docs/scope.md) says what it does and what it leaves out.
 
 - A size slider for each display, from larger text to more space, that changes at once and remembers your choice.
 - More sharp sizes for external monitors, in fine steps. A 1080p Dell goes from 6 to 62.
