@@ -1,0 +1,3 @@
+# GitHub can't name Blood yet, so it would call this project 100% Makefile.
+# https://github.com/github-linguist/linguist/pull/8427 asks for it.
+Makefile linguist-detectable=false

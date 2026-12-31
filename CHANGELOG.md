@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (not released yet)
+## 0.1.0 (31 December 2026)
 
 First public version, for Apple silicon and macOS 15 or later. [What's in and what's out](docs/scope.md) says what it does and what it leaves out.
 

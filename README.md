@@ -101,13 +101,13 @@ Measured with macOS 27.0.1. The [test log](docs/testing.md) has the details.
 You need a Mac with Apple silicon and macOS 15 or later.
 
 1. Download the zip from the [latest release](../../releases/latest) and move BloodierDisplay to Applications.
-2. Open it. macOS will block it the first time, because the app isn't signed with a paid Apple developer account.
+2. Open it. The first time, macOS will block it and say Apple couldn't check it for malware, because the app isn't signed with a paid Apple developer account. Choose Done.
 3. Go to System Settings > Privacy & Security, scroll down and choose Open Anyway.
 4. Choose Done in the welcome window. Nothing changes until you do.
 
 <p><img src="docs/images/welcome.webp" width="560" alt="The welcome window listing two displays, with switches for brightness keys and opening at login"></p>
 
-No icon in the menu bar? The bar is probably full. Open the app again and its menu appears at the top of the screen.
+No icon in the menu bar? The bar is probably full, or an app such as Bartender is hiding it. Open BloodierDisplay again and its menu appears at the top of the screen.
 
 ### Build it yourself
 
